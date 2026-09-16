@@ -17,6 +17,14 @@ arrays = [Array]
     @testset "problems" Tests.test_problems()
     @testset "grouped bodies" GroupedBodyTests.run_all()
     @testset "case files" CaseFileTests.run_all()
+    @testset "structural FSI" verbose = true begin
+        @testset "types" Tests.test_structural_types()
+        @testset "interface" Tests.test_structural_interface()
+        @testset "operators" Tests.test_structural_operators()
+        @testset "FsiCoupler" Tests.test_structural_coupler()
+        @testset "initial_sol" Tests.test_structural_initial_sol()
+        @testset "time step" Tests.test_structural_step()
+    end
     @testset "operators" begin
         @testset "$δ" for δ in (DeltaYang3S(), DeltaRoma())
             Tests.test_delta_func(δ)

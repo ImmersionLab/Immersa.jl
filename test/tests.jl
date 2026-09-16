@@ -1448,4 +1448,335 @@ function test_cnab_io(array, ::Val{3})
     end
 end
 
+# ---------------------------------------------------------------------------
+# Structural FSI abstraction
+# ---------------------------------------------------------------------------
+# Locks in the generic structural-body interface that the FSI solver is written
+# against — `AbstractStructuralBody`, `AbstractStructuralOperators`,
+# `structural_scalar_type`, `prescribed_body` — plus the two generic entry
+# points (`FsiCoupler`, `initial_sol`) that must dispatch on the abstract type
+# rather than on `GeometricNonlinearBody`. A second structural model has to be
+# able to slot in through exactly these hooks.
+
+"""
+    _beam_body(T=Float64; nb, L, prescribed)
+
+A small clamped cantilever beam for the structural tests: `nb` nodes over length
+`L`, with DOFs 1:3 (the root node) pinned to zero.
+"""
+function _beam_body(
+    T::Type=Float64;
+    nb=4,
+    L=T(0.6),
+    prescribed=Immersa.NothingBody(),
+    bcs=[StructureBC{T}(i, (_, _, _) -> zero(T)) for i in 1:3],
+)
+    xs = range(zero(T), L, nb)
+    GeometricNonlinearBody(;
+        xref=[SVector(x, zero(T)) for x in xs],
+        ds0=fill(T(step(xs)), nb),
+        m=fill(T(0.075), nb),
+        kb=fill(T(1e-4), nb),
+        ke=fill(T(1e3), nb),
+        bcs,
+        prescribed,
+    )
+end
+
+"""
+    _assembled_operators(body; dt=0.01)
+
+Build and populate a body's structural operators the way `initial_sol` does,
+returning `(ops, points, state)`.
+"""
+function _assembled_operators(body; dt=0.01)
+    T = Immersa.structural_scalar_type(body)
+    ops = Immersa.structural_operators(CPU(), body)
+    points = Immersa.BodyPoints{2,T}(CPU(), Immersa.point_count(body))
+    state = Immersa.StructuralState{T}(CPU(), Immersa.structure_var_count(body))
+    Immersa.update_structure!(points, state, body, ops, 0, zero(T))
+    Immersa.init_structure_operators!(ops, body, points, state, dt)
+    (ops, points, state)
+end
+
+"""
+    _beam_problem(body)
+
+A deliberately tiny FSI problem (32×32, 2 levels) around `body` — small enough to
+advance a couple of steps inside the test suite.
+"""
+_beam_problem(body) = IBProblem(
+    Grid(; h=0.1, n=(32, 32), x0=(-0.8, -1.6), levels=2),
+    body,
+    100.0,
+    UniformFlow(t -> SVector(1.0, 0.0)),
+)
+
+function test_structural_types()
+    # The beam plugs into the generic FSI path through the abstract types.
+    @test GeometricNonlinearBody <: AbstractStructuralBody
+    @test AbstractStructuralBody <: AbstractBody
+    @test Immersa.GeometricNonlinearBodyOperators <: AbstractStructuralOperators
+
+    # ...and the abstract types are the *documented* extension points, so they
+    # must be reachable without reaching into the module.
+    @test isdefined(Immersa, :AbstractStructuralBody)
+    @test isdefined(Immersa, :AbstractStructuralOperators)
+
+    body = _beam_body()
+    @test body isa AbstractStructuralBody
+    @test body isa AbstractBody
+    # A structural body must not be mistaken for a prescribed-motion one: the
+    # solver picks the FSI path by exactly this distinction.
+    @test !(body isa Immersa.AbstractPrescribedBody)
+end
+
+function test_structural_interface()
+    body = _beam_body()
+
+    # `prescribed_body` must hand back the very same object, not a copy.
+    @test Immersa.prescribed_body(body) === body.prescribed
+    @test Immersa.prescribed_body(body) isa Immersa.AbstractPrescribedBody
+
+    @test Immersa.structural_scalar_type(body) === Float64
+    @test Immersa.structural_scalar_type(_beam_body(Float32)) === Float32
+
+    # Point bookkeeping with no prescribed sub-body.
+    @test Immersa.deforming_point_count(body) == 4
+    @test Immersa.deforming_point_range(body) == 1:4
+    @test Immersa.structure_var_count(body) == 3 * 4
+    @test Immersa.point_count(body) == 4
+    @test isempty(Immersa.prescribed_point_range(body))
+
+    # With a prescribed sub-body attached, `prescribed_body` is the accessor the
+    # generic solver uses to reach it, and the point ranges must partition the
+    # combined point array.
+    let sub = StaticBody([SVector(-0.2, 0.0), SVector(-0.1, 0.0)], [0.1, 0.1]),
+        body2 = _beam_body(; prescribed=sub)
+
+        @test Immersa.prescribed_body(body2) === sub
+        @test Immersa.point_count(body2) == 4 + 2
+        @test Immersa.deforming_point_range(body2) == 1:4
+        @test Immersa.prescribed_point_range(body2) == 5:6
+        @test length(Immersa.prescribed_point_range(body2)) ==
+            Immersa.point_count(Immersa.prescribed_body(body2))
+        # Deforming and prescribed ranges tile the point array exactly once.
+        @test vcat(
+            collect(Immersa.deforming_point_range(body2)),
+            collect(Immersa.prescribed_point_range(body2)),
+        ) == collect(1:Immersa.point_count(body2))
+    end
+end
+
+function test_structural_operators()
+    body = _beam_body()
+    n = Immersa.structure_var_count(body)
+    ops = Immersa.structural_operators(CPU(), body)
+
+    @test ops isa Immersa.GeometricNonlinearBodyOperators
+    @test ops isa AbstractStructuralOperators
+
+    # Shapes the generic coupling step relies on.
+    @test size(ops.M) == (n, n)
+    @test size(ops.K) == (n, n)
+    @test size(ops.Q) == (n, n)
+    @test length(ops.Fint) == n
+    @test all(isfinite, ops.M)
+    @test all(isfinite, ops.K)
+
+    # `structural_operators` only *allocates* `M`/`K`/`Fint`; they are filled by
+    # `init_structure_operators!`. What it does compute is `Q` and the reference
+    # element angles, which are all zero for a beam laid out along +x.
+    @test all(iszero, ops.M)
+    @test all(iszero, ops.K)
+    @test ops.β0 ≈ zeros(Immersa.deforming_point_count(body) - 1)
+
+    # Populate the operators the way `initial_sol` does, which also exercises
+    # `update_structure!` and `init_structure_operators!`.
+    (ops, points, state) = _assembled_operators(body)
+
+    # Zero displacement ⇒ points sit on the reference shape.
+    @test points.x ≈ body.xref
+    @test all(isfinite, ops.M)
+    @test all(isfinite, ops.K)
+    @test ops.M ≈ ops.M'
+
+    # Boundary conditions are applied to the operators with a deliberate
+    # asymmetry that a second structural model must not break: `M` gets zero
+    # rows *and* columns at a constrained DOF, while `K` additionally gets a
+    # unit diagonal there. That is what keeps `Khat = K + (4/dt²)M` invertible
+    # even though `M` itself is singular.
+    bc_dofs = [bc.index for bc in body.bcs]
+    free = setdiff(1:n, bc_dofs)
+    for i in bc_dofs
+        @test all(iszero, ops.M[i, :])
+        @test all(iszero, ops.M[:, i])
+        @test ops.K[i, i] == 1
+        @test all(iszero, ops.K[i, free])
+        @test all(iszero, ops.K[free, i])
+    end
+
+    # On the unconstrained DOFs the consistent mass matrix is positive definite,
+    # and the effective stiffness stays invertible despite the singular `M`.
+    @test isposdef(ops.M[free, free])
+    @test all(isfinite, ops.Khat \ ones(n))
+
+    # Solver-free regression on the assembled operators. Unlike the FSI step
+    # test below, nothing here goes through an iterative solver or the RNG, so
+    # these are pinned to machine precision — this is what actually locks the
+    # beam formulation (M, K, Q) against accidental change.
+    let dt = 0.01,
+        b = _beam_body(; bcs=StructureBC{Float64}[]),  # unconstrained: exact identities hold
+        (o, _, _) = _assembled_operators(b; dt),
+        nel = Immersa.deforming_point_count(b) - 1,
+        total_mass = sum(b.m[i] * b.ds0[i] for i in 1:nel)
+
+        # Each element's consistent mass block sums to exactly m·Δs in both the
+        # axial (140+70+70+140) and transverse (156+54+54+156) DOFs — the 420
+        # denominators cancel — so the whole matrix reproduces the beam mass.
+        @test total_mass ≈ 0.045
+        @test sum(o.M[1:3:end, 1:3:end]) ≈ total_mass
+        @test sum(o.M[2:3:end, 2:3:end]) ≈ total_mass
+
+        # Rigid-body translation stores no elastic energy in a free-free beam.
+        @test norm(o.K * repeat([1.0, 0.0, 0.0], nel + 1)) ≈ 0 atol = 1e-10
+        @test norm(o.K * repeat([0.0, 1.0, 0.0], nel + 1)) ≈ 0 atol = 1e-10
+
+        # The Newmark effective stiffness really is K + (4/dt²)M. `update_Khat!`
+        # factorises it in place, so check the stored factorisation against the
+        # explicitly formed matrix — this pins the 4/dt² coefficient, which the
+        # FSI step test cannot see (the fixed-point iteration converges to the
+        # same answer for a perturbed Khat, only more slowly).
+        let rhs = collect(1.0:length(o.Fint))
+            @test o.Khat \ rhs ≈ (o.K + (4 / dt^2) * o.M) \ rhs
+        end
+
+        # Whole-operator fingerprints: sensitive to every assembled coefficient.
+        @test norm(o.M) ≈ 0.0249083755277 rtol = 1e-9
+        @test norm(o.K) ≈ 20000.0000090911 rtol = 1e-9
+        @test norm(Matrix(o.Q)) ≈ 0.332084490519 rtol = 1e-9
+    end
+end
+
+function test_structural_coupler()
+    body = _beam_body()
+    n = Immersa.structure_var_count(body)
+
+    # The constructor reached must be the generic one, not a
+    # `GeometricNonlinearBody` method: that is the whole point of the abstraction.
+    @test which(Immersa.FsiCoupler, (CPU, typeof(body))).sig ===
+        Tuple{Type{Immersa.FsiCoupler},CPU,AbstractStructuralBody}
+
+    coupler = Immersa.FsiCoupler(CPU(), body)
+    @test coupler isa Immersa.FsiCoupler
+    @test coupler isa Immersa.AbstractCoupler
+    @test coupler.ops isa AbstractStructuralOperators
+    @test length(coupler.state.χ) == n
+    @test length(coupler.state.ζ) == n
+    @test length(coupler.state.ζdot) == n
+    @test all(iszero, coupler.state.χ)
+
+    # Keyword arguments still reach the coupler through the added dispatch layer.
+    let c = Immersa.FsiCoupler(CPU(), body; tol=1e-7, maxiter=13)
+        @test c.tol == 1e-7
+        @test c.maxiter == 13
+    end
+
+    # The scalar type comes from `structural_scalar_type`, not a hard-coded
+    # `Float64`, so a Float32 body yields a Float32 state — and every default,
+    # the tolerances included, must follow that scalar type rather than forcing
+    # the caller to restate it.
+    let body32 = _beam_body(Float32), c = Immersa.FsiCoupler(CPU(), body32)
+        @test eltype(c.state.χ) === Float32
+        @test c.tol isa Float32
+        @test c.tol == 1.0f-5
+        @test c.bicgstabl_args.abstol isa Float32
+        @test c.bicgstabl_args.reltol isa Float32
+    end
+
+    # The Float64 default is numerically unchanged by that conversion.
+    @test Immersa.FsiCoupler(CPU(), body).tol === 1e-5
+end
+
+function test_structural_initial_sol()
+    body = _beam_body()
+    prob = _beam_problem(body)
+
+    # `initial_sol` must select the FSI path off the abstract type.
+    @test which(Immersa.initial_sol, (CPU, typeof(body), NamedTuple, NamedTuple)).sig ===
+        Tuple{typeof(Immersa.initial_sol),Any,AbstractStructuralBody,Any,Any}
+
+    sol = CNAB(prob; dt=0.01)
+    @test sol.coupler isa Immersa.FsiCoupler
+    @test sol.coupler.ops isa AbstractStructuralOperators
+    @test length(sol.coupler.state.χ) == Immersa.structure_var_count(body)
+    @test length(sol.points.x) == Immersa.point_count(body)
+
+    # Initialisation places the body points on the undeformed reference shape.
+    @test all(isfinite, reinterpret(Float64, sol.points.x))
+    @test sol.points.x ≈ body.xref
+    # `initial_sol` calls `set_time!(sol, 0)`, and `set_time!` uses
+    # `t = t0 + dt*(i - 1)` — so a freshly built solution sits at `t = -dt`,
+    # and the first `step!` lands on `t = t0`. Same convention as the
+    # prescribed-body path.
+    @test sol.i == 0
+    @test sol.t == -sol.dt
+end
+
+"""
+    test_structural_step()
+
+Advance the tiny FSI problem two steps and check finiteness, boundary-condition
+enforcement and a few regression quantities.
+
+The FSI path is only reproducible up to solver tolerance: `bicgstabl!` draws an
+unseeded random shadow residual, so results move by ~5e-5 relative between RNG
+seeds (measured). The RNG is therefore seeded here, and the regression tolerance
+is set well outside that spread so the test pins the formulation rather than the
+arithmetic.
+"""
+function test_structural_step()
+    Random.seed!(1)
+
+    body = _beam_body()
+    sol = CNAB(_beam_problem(body); dt=0.01)
+
+    # Start from a slightly rotated beam so the structure actually moves.
+    let θ = deg2rad(2.0), x = range(0, 0.6, 4), χ = sol.coupler.state.χ
+        @. χ[2:3:end] = sin(θ) * x
+        @. χ[3:3:end] = θ
+    end
+
+    for _ in 1:2
+        step!(sol)
+    end
+
+    (; χ, ζ, ζdot) = sol.coupler.state
+    @test sol.i == 2
+    @test sol.t ≈ 0.01
+
+    # Nothing blew up.
+    @test all(isfinite, χ)
+    @test all(isfinite, ζ)
+    @test all(isfinite, ζdot)
+    @test all(isfinite, reinterpret(Float64, sol.points.x))
+    @test all(isfinite, reinterpret(Float64, sol.points.u))
+    @test all(isfinite, reinterpret(Float64, sol.f))
+
+    # Structural boundary conditions are enforced exactly on the clamped root.
+    @test all(iszero, χ[1:3])
+    @test sol.points.x[1] ≈ body.xref[1]
+
+    # The beam is nearly inextensible (ke = 1e3), so it should not have
+    # stretched appreciably over two steps.
+    @test norm(sol.points.x[end] - sol.points.x[1]) ≈ 0.6 rtol = 1e-2
+
+    # Regression quantities (see docstring for the tolerance rationale).
+    f = surface_force_sum(sol)
+    @test 2 * f[1] ≈ 14.4974596446 rtol = 1e-3
+    @test 2 * f[2] ≈ 0.635944776829 rtol = 1e-3
+    @test norm(χ) ≈ 0.0657347535909 rtol = 1e-3
+    @test sol.points.x[end][2] ≈ 0.0206421299518 rtol = 1e-3
+end
+
 end

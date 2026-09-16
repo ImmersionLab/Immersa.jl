@@ -221,7 +221,7 @@ end
 
 function B_deform_mul!(u_ib, f, sol::CNAB, f_work, f1, f2)
     grid = sol.prob.grid
-    body = sol.prob.body::GeometricNonlinearBody
+    body = sol.prob.body::AbstractStructuralBody
     h = gridstep(grid)
     dt = sol.dt
     i_deform = deforming_point_range(body)

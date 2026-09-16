@@ -61,7 +61,7 @@ struct StructureBC{T}
 end
 
 """
-    GeometricNonlinearBody{N,T,S,V,B} <: AbstractBody
+    GeometricNonlinearBody{N,T,S,V,B} <: AbstractStructuralBody
 
 A deformable body described by a geometrically nonlinear (co-rotational) beam model.
 
@@ -88,7 +88,7 @@ points (e.g. a clamped root or a moving base).
 """
 @kwdef struct GeometricNonlinearBody{
     N,T,S<:AbstractVector{T},V<:AbstractVector{SVector{N,T}},B<:AbstractPrescribedBody
-} <: AbstractBody
+} <: AbstractStructuralBody
     xref::V
     ds0::S
     m::S
@@ -97,6 +97,20 @@ points (e.g. a clamped root or a moving base).
     bcs::Vector{StructureBC{T}}
     prescribed::B = NothingBody()
 end
+
+"""
+    structural_scalar_type(body::GeometricNonlinearBody{N,T}) -> Type{T}
+
+Return the scalar type in which this beam model stores its structural state.
+"""
+structural_scalar_type(::GeometricNonlinearBody{N,T}) where {N,T} = T
+
+"""
+    prescribed_body(body::GeometricNonlinearBody) -> AbstractPrescribedBody
+
+Return the prescribed-motion sub-body attached to the beam (`NothingBody()` if none).
+"""
+prescribed_body(body::GeometricNonlinearBody) = body.prescribed
 
 """
     deforming_point_count(body::GeometricNonlinearBody) -> Int
@@ -144,7 +158,7 @@ function point_count(body::GeometricNonlinearBody)
 end
 
 """
-    GeometricNonlinearBodyOperators{TM,TK,TQ,S,TKh1,TKh2}
+    GeometricNonlinearBodyOperators{TM,TK,TQ,S,TKh1,TKh2} <: AbstractStructuralOperators
 
 Mutable container holding the finite-element operators for a
 `GeometricNonlinearBody`. These are assembled and updated during
@@ -160,7 +174,8 @@ the simulation as the body deforms.
 - `Fint::S`          : Internal (elastic) force vector in global coordinates.
 - `f_temp::S`        : Temporary vector for force transformations.
 """
-@kwdef mutable struct GeometricNonlinearBodyOperators{TM,TK,TQ,S,TKh1,TKh2}
+@kwdef mutable struct GeometricNonlinearBodyOperators{TM,TK,TQ,S,TKh1,TKh2} <:
+                      AbstractStructuralOperators
     M::TM
     K::TK
     Q::TQ
