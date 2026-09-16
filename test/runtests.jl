@@ -25,6 +25,15 @@ arrays = [Array]
         @testset "initial_sol" Tests.test_structural_initial_sol()
         @testset "time step" Tests.test_structural_step()
     end
+    @testset "spring-mass" verbose = true begin
+        @testset "types" Tests.test_spring_mass_types()
+        @testset "assembly" Tests.test_spring_mass_assembly()
+        @testset "internal force" Tests.test_spring_mass_internal_force()
+        @testset "Khat" Tests.test_spring_mass_khat()
+        @testset "sensitivity" Tests.test_spring_mass_sensitivity()
+        @testset "constant operators" Tests.test_spring_mass_constant_operators()
+        @testset "deferred interface" Tests.test_spring_mass_deferred_interface()
+    end
     @testset "operators" begin
         @testset "$δ" for δ in (DeltaYang3S(), DeltaRoma())
             Tests.test_delta_func(δ)

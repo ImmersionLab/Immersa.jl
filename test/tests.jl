@@ -1779,4 +1779,252 @@ function test_structural_step()
     @test sol.points.x[end][2] ≈ 0.0206421299518 rtol = 1e-3
 end
 
+
+# ---------------------------------------------------------------------------
+# Lumped mass-spring structural model
+# ---------------------------------------------------------------------------
+# The chain is deliberately NONUNIFORM — every m, k and kg entry is a distinct
+# prime — so an indexing slip in the assembly produces a visibly wrong entry
+# instead of a coincidentally plausible symmetric one.
+
+_spring_body(;
+    m=[2.0, 3.0, 5.0, 7.0],
+    k=[11.0, 13.0, 17.0, 19.0],
+    kg=[23.0, 29.0, 31.0, 37.0],
+) = SpringMassBody(; m, k, kg)
+
+"""
+    _spring_ops(body; dt, χ)
+
+Allocate and fully initialise the operators for a `SpringMassBody`, with the
+structural state set to `χ`. Returns `(ops, state)`.
+"""
+function _spring_ops(body; dt=0.01, χ=zeros(Immersa.structure_var_count(body)))
+    T = Immersa.structural_scalar_type(body)
+    n = Immersa.structure_var_count(body)
+    ops = Immersa.structural_operators(CPU(), body)
+    state = Immersa.StructuralState{T}(CPU(), n)
+    state.χ .= χ
+    # `points` is unused by this model, so the purely structural path passes
+    # `nothing` rather than inventing marker geometry.
+    Immersa.init_structure_operators!(ops, body, nothing, state, dt)
+    (ops, state)
+end
+
+# M = diag(m), written out by hand.
+_SPRING_M_EXPECTED = [
+    2.0 0.0 0.0 0.0
+    0.0 3.0 0.0 0.0
+    0.0 0.0 5.0 0.0
+    0.0 0.0 0.0 7.0
+]
+
+# K = Aᵀ diag(k) A + diag(kg), worked out by hand from
+#     A[1,1] = 1;  A[i,i] = 1, A[i,i-1] = -1 for i = 2:n
+# which gives  K[i,i] = k[i] + k[i+1] + kg[i]  (with k[n+1] ≡ 0)
+#              K[i,i+1] = K[i+1,i] = -k[i+1]
+# so with k = (11,13,17,19) and kg = (23,29,31,37):
+#     K[1,1] = 11+13+23 = 47      K[2,2] = 13+17+29 = 59
+#     K[3,3] = 17+19+31 = 67      K[4,4] = 19+0 +37 = 56
+_SPRING_K_EXPECTED = [
+    47.0 -13.0 0.0 0.0
+    -13.0 59.0 -17.0 0.0
+    0.0 -17.0 67.0 -19.0
+    0.0 0.0 -19.0 56.0
+]
+
+function test_spring_mass_types()
+    body = _spring_body()
+
+    @test SpringMassBody <: AbstractStructuralBody
+    @test SpringMassBody <: AbstractBody
+    @test Immersa.SpringMassOperators <: AbstractStructuralOperators
+    @test body isa AbstractStructuralBody
+    @test !(body isa Immersa.AbstractPrescribedBody)
+
+    @test Immersa.structural_scalar_type(body) === Float64
+    @test Immersa.structure_var_count(body) == 4
+
+    # Allocation only: the matrices are filled by `init_structure_operators!`.
+    let ops = Immersa.structural_operators(CPU(), body)
+        @test ops isa Immersa.SpringMassOperators
+        @test ops isa AbstractStructuralOperators
+        @test size(ops.M) == (4, 4)
+        @test size(ops.K) == (4, 4)
+        @test length(ops.Fint) == 4
+        @test all(iszero, ops.M)
+        @test all(iszero, ops.K)
+        @test all(iszero, ops.Fint)
+    end
+
+    # Constructor validation.
+    @test_throws DimensionMismatch SpringMassBody(; m=[1.0, 2.0], k=[1.0], kg=[1.0, 2.0])
+    @test_throws DimensionMismatch SpringMassBody(; m=[1.0], k=[1.0], kg=[1.0, 2.0])
+    @test_throws ArgumentError SpringMassBody(; m=Float64[], k=Float64[], kg=Float64[])
+
+    # kg defaults to zero, so a chain with no grounded springs is easy to state.
+    let b = SpringMassBody(; m=[1.0, 2.0], k=[3.0, 4.0])
+        @test all(iszero, b.kg)
+        @test length(b.kg) == 2
+    end
+
+    # Float32 carries through.
+    let b32 = SpringMassBody(; m=Float32[1, 2], k=Float32[3, 4], kg=Float32[5, 6])
+        @test Immersa.structural_scalar_type(b32) === Float32
+        @test eltype(Immersa.structural_operators(CPU(), b32).M) === Float32
+    end
+end
+
+function test_spring_mass_assembly()
+    body = _spring_body()
+    (ops, _) = _spring_ops(body)
+
+    # (A) M is exactly diag(m).
+    @test ops.M == _SPRING_M_EXPECTED
+    @test ops.M == Diagonal(body.m)
+
+    # (B) K is exactly Aᵀ diag(k) A + diag(kg).
+    @test ops.K == _SPRING_K_EXPECTED
+    @test ops.K == ops.K'
+
+    # Rebuilt independently from the definition, to catch a hand-arithmetic slip
+    # in the literal above as well as an assembly bug.
+    let n = 4, A = zeros(n, n)
+        A[1, 1] = 1
+        for i in 2:n
+            A[i, i] = 1
+            A[i, i-1] = -1
+        end
+        @test ops.K ≈ A' * Diagonal(body.k) * A + Diagonal(body.kg)
+    end
+end
+
+function test_spring_mass_internal_force()
+    χ = [0.1, -0.2, 0.3, -0.4]
+    body = _spring_body()
+    (ops, state) = _spring_ops(body; χ)
+
+    # (C) The model is linear, so Fint is exactly K χ.
+    @test ops.Fint == ops.K * χ
+    @test ops.Fint ≈ _SPRING_K_EXPECTED * χ
+
+    # A state change is picked up by `update_structure_operators!`.
+    χ2 = [-1.0, 0.5, 0.25, 2.0]
+    state.χ .= χ2
+    Immersa.update_structure_operators!(ops, body, nothing, state, 0.01)
+    @test ops.Fint == ops.K * χ2
+
+    # Zero displacement ⇒ zero internal force.
+    state.χ .= 0
+    Immersa.update_structure_operators!(ops, body, nothing, state, 0.01)
+    @test all(iszero, ops.Fint)
+end
+
+function test_spring_mass_khat()
+    dt = 0.01
+    body = _spring_body()
+    (ops, _) = _spring_ops(body; dt)
+
+    Khat_expected = _SPRING_K_EXPECTED + (4 / dt^2) * _SPRING_M_EXPECTED
+    rhs = [1.0, -2.0, 3.0, -4.0]
+
+    # (D) Khat really is K + (4/dt²)M — checked at matrix level by undoing the
+    # LU, and through the solve that the Newmark step actually performs.
+    @test ops.Khat.L * ops.Khat.U ≈ Khat_expected[ops.Khat.p, :]
+    @test ops.Khat \ rhs ≈ Khat_expected \ rhs
+
+    # (E) The legacy explicit inverse and the factorised solve agree. The old
+    # ImmersedBodies.jl code formed `inv(Khat)` (with a TODO to factorise);
+    # Immersa factorises, and the two must match to round-off.
+    err = maximum(abs, inv(Khat_expected) * rhs - ops.Khat \ rhs)
+    @test err < 1e-12
+    @test err / norm(ops.Khat \ rhs) < 1e-12
+end
+
+function test_spring_mass_sensitivity()
+    # (F) Perturbing one coefficient must move exactly the entries it should.
+    base = _spring_body()
+    (ops0, _) = _spring_ops(base)
+
+    # A single mass touches only its own diagonal entry of M, and never K.
+    let b = _spring_body(; m=[2.0, 3.0, 50.0, 7.0]), (o, _) = _spring_ops(b)
+        @test o.M[3, 3] == 50.0
+        @test o.M != ops0.M
+        @test o.M[1, 1] == ops0.M[1, 1]
+        @test o.M[2, 2] == ops0.M[2, 2]
+        @test o.M[4, 4] == ops0.M[4, 4]
+        @test o.K == ops0.K
+    end
+
+    # k[2] couples masses 1 and 2, so it moves the leading 2×2 block only.
+    let b = _spring_body(; k=[11.0, 130.0, 17.0, 19.0]), (o, _) = _spring_ops(b)
+        @test o.K[1, 1] == 11.0 + 130.0 + 23.0
+        @test o.K[1, 2] == -130.0
+        @test o.K[2, 1] == -130.0
+        @test o.K[2, 2] == 130.0 + 17.0 + 29.0
+        @test o.K[3, 3] == ops0.K[3, 3]
+        @test o.K[3, 4] == ops0.K[3, 4]
+        @test o.K[4, 4] == ops0.K[4, 4]
+        @test o.M == ops0.M
+    end
+
+    # k[1] grounds mass 1, so it appears only at K[1,1].
+    let b = _spring_body(; k=[110.0, 13.0, 17.0, 19.0]), (o, _) = _spring_ops(b)
+        @test o.K[1, 1] == 110.0 + 13.0 + 23.0
+        @test o.K[1, 2] == ops0.K[1, 2]
+        @test o.K[2, 2] == ops0.K[2, 2]
+    end
+
+    # A grounded spring only ever adds to its own diagonal entry.
+    let b = _spring_body(; kg=[23.0, 29.0, 31.0, 370.0]), (o, _) = _spring_ops(b)
+        @test o.K[4, 4] == 19.0 + 370.0
+        @test o.K[1:3, 1:3] == ops0.K[1:3, 1:3]
+        @test o.K[3, 4] == ops0.K[3, 4]
+        @test o.M == ops0.M
+    end
+end
+
+function test_spring_mass_constant_operators()
+    body = _spring_body()
+    (ops, state) = _spring_ops(body)
+
+    # M and K are constant for this model. Stamp sentinels into them: if
+    # `update_structure_operators!` rebuilt the matrices the sentinels would be
+    # overwritten, so this checks the *absence* of the rebuild rather than
+    # merely that a rebuild reproduces the same numbers.
+    ops.M[1, 1] = -12345.0
+    ops.K[2, 2] = -54321.0
+    state.χ .= [1.0, 2.0, 3.0, 4.0]
+    Immersa.update_structure_operators!(ops, body, nothing, state, 0.01)
+
+    @test ops.M[1, 1] == -12345.0
+    @test ops.K[2, 2] == -54321.0
+    # Fint is the one thing that does get refreshed.
+    @test ops.Fint == ops.K * state.χ
+end
+
+function test_spring_mass_deferred_interface()
+    body = _spring_body()
+
+    # The structural half of the interface is implemented...
+    @test hasmethod(Immersa.structural_scalar_type, Tuple{SpringMassBody})
+    @test hasmethod(Immersa.structure_var_count, Tuple{SpringMassBody})
+    @test hasmethod(Immersa.structural_operators, Tuple{CPU,SpringMassBody})
+
+    # ...and the geometric/FSI half is deliberately NOT, so that routing this
+    # body through CNAB fails loudly at the missing extension point instead of
+    # running with invented marker geometry. These assertions are expected to
+    # flip when the kinematics are ported.
+    @test !hasmethod(Immersa.point_count, Tuple{SpringMassBody})
+    @test !hasmethod(Immersa.deforming_point_range, Tuple{SpringMassBody})
+    @test !hasmethod(Immersa.prescribed_point_range, Tuple{SpringMassBody})
+    @test !hasmethod(Immersa.prescribed_body, Tuple{SpringMassBody})
+
+    # No prescribed DOFs: applying boundary conditions leaves χ untouched.
+    let χ = [1.0, 2.0, 3.0, 4.0], χ0 = copy(χ)
+        Immersa.update_structure_bc!(χ, body, 1, 0.0)
+        @test χ == χ0
+    end
+end
+
 end

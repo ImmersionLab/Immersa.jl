@@ -340,11 +340,14 @@ Form and factorise the effective stiffness matrix used in the Newmark time integ
 
 The result is stored as an in-place LU factorisation in `ops.Khat`.
 
+Shared by every structural model whose operators expose `M`, `K`, `Khat_temp`
+and `Khat` — the beam and the mass-spring chain both use this method.
+
 # Arguments
-- `ops::GeometricNonlinearBodyOperators` : Operator container (modified in place).
-- `dt`                                   : Time step size.
+- `ops::AbstractStructuralOperators` : Operator container (modified in place).
+- `dt`                               : Time step size.
 """
-function update_Khat!(ops::GeometricNonlinearBodyOperators, dt)
+function update_Khat!(ops::AbstractStructuralOperators, dt)
     @. ops.Khat_temp = ops.K + (4 / dt^2) * ops.M
     ops.Khat = lu!(ops.Khat_temp)
 
