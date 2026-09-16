@@ -2027,4 +2027,276 @@ function test_spring_mass_deferred_interface()
     end
 end
 
+
+# ---------------------------------------------------------------------------
+# Gaussian membrane kinematics
+# ---------------------------------------------------------------------------
+# These tests are solver-free. They pin Immersa's port against golden values
+# produced by running the ORIGINAL ImmersedBodies.jl `PointSpacing` code
+# unmodified — see test/data/membrane_golden.txt for provenance.
+
+const _MEMBRANE_NB = 9
+
+_membrane_golden() = _membrane_golden_cache[]
+const _membrane_golden_cache = Ref{Dict{String,Vector{Vector{Float64}}}}()
+
+function _load_membrane_golden()
+    path = joinpath(@__DIR__, "data", "membrane_golden.txt")
+    d = Dict{String,Vector{Vector{Float64}}}()
+    for line in eachline(path)
+        (isempty(line) || startswith(line, "#")) && continue
+        parts = split(line)
+        push!(get!(d, parts[1], Vector{Float64}[]), parse.(Float64, parts[2:end]))
+    end
+    d
+end
+
+"""
+    _straight_membrane(; n_markers)
+
+The same reference geometry the golden values were generated from: a straight
+unit segment from (0,0) to (1,0) with the interface normal along +y.
+"""
+_straight_membrane(; n_markers=_MEMBRANE_NB) =
+    GaussianMembrane(t -> SVector(t, 0.0); n_markers, normal=SVector(0.0, 1.0))
+
+# Rows of the golden file for one record type at one interface displacement,
+# in marker order.
+function _golden_rows(kind, q)
+    rows = filter(r -> r[1] == q, _membrane_golden()[kind])
+    sort!(rows; by=r -> r[2])
+    rows
+end
+
+_golden_qs() = unique(r[1] for r in _membrane_golden()["pos"])
+
+function test_membrane_profile()
+    isassigned(_membrane_golden_cache) || (_membrane_golden_cache[] = _load_membrane_golden())
+
+    # (1) The Gaussian profile is exactly the original formula.
+    for x in (-1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0)
+        @test Immersa.membrane_profile(x) == exp(-(3x)^2 / 2)
+    end
+
+    # Peak of 1 at the centre, symmetric, and deliberately NOT zero at the ends.
+    @test Immersa.membrane_profile(0.0) == 1.0
+    @test Immersa.membrane_profile(-0.3) == Immersa.membrane_profile(0.3)
+    @test Immersa.membrane_profile(1.0) ≈ exp(-4.5)
+    @test Immersa.membrane_profile(1.0) ≈ 0.011109 atol = 1e-6
+    @test Immersa.membrane_profile(-1.0) == Immersa.membrane_profile(1.0)
+
+    # The deformed curve is Xundef(s) + q n g(2s-1).
+    let mem = _straight_membrane(), q = 0.2, c = Immersa.deformed_curve(mem, q)
+        for s in (0.0, 0.2, 0.5, 0.8, 1.0)
+            @test c(s) ≈ SVector(s, q * exp(-(3 * (2s - 1))^2 / 2))
+        end
+    end
+end
+
+function test_membrane_reference_recovery()
+    mem = _straight_membrane()
+
+    # (2) At q = 0 the markers sit on the reference geometry.
+    pts = Immersa.membrane_marker_positions(mem, 0.0)
+    @test length(pts) == _MEMBRANE_NB
+    @test maximum(norm, pts .- mem.xref) < 1e-12
+
+    # The reference markers are themselves equally spaced along the straight
+    # segment, so this is a check on the geometry and not just on consistency.
+    for (i, p) in enumerate(pts)
+        @test p ≈ SVector((i - 1) / (_MEMBRANE_NB - 1), 0.0) atol = 1e-12
+    end
+
+    # Zero offsets, and an unstretched membrane.
+    @test maximum(norm, Immersa.membrane_marker_offsets(mem, 0.0)) < 1e-12
+    @test Immersa.deformed_arclength(mem, 0.0) ≈ 1.0 atol = 1e-12
+    @test Immersa.membrane_stretch(mem, 0.0) ≈ 1.0 atol = 1e-12
+
+    # The a → 0 limit of the stretch law is the identity, not a NaN.
+    let f = Immersa.material_point_stretch(1.0)
+        for s in (0.0, 0.25, 0.5, 0.75, 1.0)
+            @test f(s) ≈ s atol = 1e-12
+            @test isfinite(f(s))
+        end
+    end
+
+    # At q = 0 the Jacobian collapses to the Gaussian along the normal.
+    let w = Immersa.deform_weights(mem, 0.0)
+        for (i, s) in enumerate(range(0, 1, _MEMBRANE_NB))
+            @test w[i] ≈ SVector(0.0, Immersa.membrane_profile(2s - 1)) atol = 1e-8
+        end
+    end
+end
+
+function test_membrane_against_old()
+    mem = _straight_membrane()
+    g = _membrane_golden()
+
+    @test mem.s_undef_end ≈ g["s_undef_end"][1][1] atol = 1e-14
+
+    # (4) Deformed total arclength, at both sampling resolutions the original
+    # used (500 for the reference length, 1000 inside the material-point map).
+    for r in g["arclen"]
+        @test Immersa.deformed_arclength(mem, r[1]) ≈ r[2] atol = 1e-12
+    end
+    for r in g["arclen1000"]
+        @test Immersa.deformed_arclength(mem, r[1]; sample=1000) ≈ r[2] atol = 1e-12
+    end
+
+    # (5) The material-point stretch mapping.
+    for r in g["stretch"]
+        q, s, expected = r
+        λ = Immersa.membrane_stretch(mem, q)
+        @test Immersa.material_point_stretch(λ)(s) ≈ expected atol = 1e-12
+    end
+
+    for q in _golden_qs()
+        # (6) material_pt positions, point by point.
+        let mp = Immersa.material_point_map(mem, q), rows = _golden_rows("matpt", q)
+            @test length(rows) == _MEMBRANE_NB
+            for r in rows
+                i = Int(r[2])
+                @test mp((i - 1) / (_MEMBRANE_NB - 1)) ≈ SVector(r[3], r[4]) atol = 1e-12
+            end
+        end
+
+        # (3) Redistributed marker positions, point by point.
+        let pts = Immersa.membrane_marker_positions(mem, q), rows = _golden_rows("pos", q)
+            @test length(rows) == _MEMBRANE_NB
+            for r in rows
+                @test pts[Int(r[2])] ≈ SVector(r[3], r[4]) atol = 1e-12
+            end
+        end
+
+        # (7) material_pt_velocity / deform_weights, point by point. The looser
+        # tolerance is the ε = 1e-5 central difference amplifying round-off by
+        # 1/(2ε): the underlying material_pt above agrees to ~1e-16.
+        let w = Immersa.deform_weights(mem, q), rows = _golden_rows("jac", q)
+            @test length(rows) == _MEMBRANE_NB
+            for r in rows
+                @test w[Int(r[2])] ≈ SVector(r[3], r[4]) atol = 1e-8
+            end
+        end
+    end
+end
+
+function test_membrane_jacobian_fd()
+    mem = _straight_membrane()
+
+    # (8) Independent finite-difference check of the Jacobian, at a step an
+    # order of magnitude away from the ε = 1e-5 used inside the implementation,
+    # so this is a genuine check rather than a restatement.
+    for q in (0.0, 0.05, 0.2, -0.2)
+        w = Immersa.deform_weights(mem, q)
+        h = 1e-4
+        mp_plus = Immersa.material_point_map(mem, q + h)
+        mp_minus = Immersa.material_point_map(mem, q - h)
+        for (i, s) in enumerate(range(0, 1, _MEMBRANE_NB))
+            fd = (mp_plus(s) - mp_minus(s)) / (2h)
+            @test w[i] ≈ fd atol = 1e-6
+        end
+    end
+end
+
+function test_membrane_symmetry()
+    mem = _straight_membrane()
+
+    # (9) The membrane is symmetric about its midpoint: mirroring the marker
+    # index reflects x about 1/2 and leaves the normal displacement unchanged.
+    for q in (0.05, 0.2, -0.2)
+        pts = Immersa.membrane_marker_positions(mem, q)
+        w = Immersa.deform_weights(mem, q)
+        n = _MEMBRANE_NB
+        for i in 1:n
+            j = n + 1 - i
+            @test pts[i][1] ≈ 1 - pts[j][1] atol = 1e-12
+            @test pts[i][2] ≈ pts[j][2] atol = 1e-12
+            # The tangential Jacobian is antisymmetric, the normal one symmetric.
+            @test w[i][1] ≈ -w[j][1] atol = 1e-8
+            @test w[i][2] ≈ w[j][2] atol = 1e-8
+        end
+        # The midpoint sits at the crest, displaced by exactly q.
+        @test pts[(n+1)÷2] ≈ SVector(0.5, q) atol = 1e-12
+    end
+
+    # Reversing the sign of q mirrors the membrane about the reference line.
+    let p = Immersa.membrane_marker_positions(mem, 0.2),
+        m = Immersa.membrane_marker_positions(mem, -0.2)
+
+        for i in 1:_MEMBRANE_NB
+            @test p[i][1] ≈ m[i][1] atol = 1e-12
+            @test p[i][2] ≈ -m[i][2] atol = 1e-12
+        end
+    end
+end
+
+function test_membrane_position_vs_displacement()
+    mem = _straight_membrane()
+    q = 0.2
+
+    # (D) Marker positions come from equal-arclength redistribution, NOT from
+    # the material-point Jacobian. Confirm the two really are different, so the
+    # cheaper-looking `xref + J*q` approximation can never quietly creep in.
+    pts = Immersa.membrane_marker_positions(mem, q)
+    approx = mem.xref .+ Immersa.deform_weights(mem, q) .* q
+    @test maximum(norm, pts .- approx) > 1e-3
+
+    # Positions and offsets are consistent with each other.
+    @test Immersa.membrane_marker_offsets(mem, q) ≈ pts .- mem.xref
+
+    # Redistribution genuinely moves markers off their reference parameters:
+    # equal arclength on a bulged curve is not equal parameter.
+    @test pts[2][1] != 1 / (_MEMBRANE_NB - 1)
+    # ...while the material point for the same reference parameter lands
+    # somewhere else again.
+    @test norm(pts[2] - Immersa.material_point_map(mem, q)(1 / (_MEMBRANE_NB - 1))) > 1e-4
+
+    # (B) Redistribution keeps markers near-uniformly spaced along the deformed
+    # membrane. The spacing is not *exactly* uniform — equal arclength along a
+    # curved path does not give equal chord length between a finite number of
+    # markers — but it is far more uniform than sampling the curve at fixed
+    # reference parameters, which is the thing redistribution exists to avoid.
+    let spread = a -> begin
+            d = [norm(a[i+1] - a[i]) for i in 1:(_MEMBRANE_NB-1)]
+            (maximum(d) - minimum(d)) / maximum(d)
+        end
+
+        naive = [
+            SVector(s, q * Immersa.membrane_profile(2s - 1)) for
+            s in range(0, 1, _MEMBRANE_NB)
+        ]
+
+        @test spread(pts) < 0.05
+        @test spread(pts) < spread(naive) / 5
+    end
+end
+
+function test_membrane_interface_dof()
+    # (10) The interface DOF is the last structural DOF, reached only through
+    # the helper rather than by scattering `end` through the implementation.
+    for n in (1, 2, 5)
+        body = SpringMassBody(; m=fill(1.0, n), k=fill(2.0, n), kg=fill(3.0, n))
+        @test Immersa.interface_dof(body) == n
+        @test Immersa.interface_dof(body) == Immersa.structure_var_count(body)
+
+        χ = collect(1.0:n)
+        @test Immersa.interface_displacement(body, χ) == χ[end]
+        @test Immersa.interface_displacement(body, χ) == χ[Immersa.interface_dof(body)]
+    end
+
+    # Membrane construction is validated.
+    @test_throws ArgumentError GaussianMembrane(
+        t -> SVector(t, 0.0); n_markers=1, normal=SVector(0.0, 1.0)
+    )
+    @test_throws ArgumentError GaussianMembrane(
+        t -> SVector(t, 0.0); n_markers=5, normal=SVector(0.0, 0.0)
+    )
+
+    # The normal is normalised, and marker count is honoured.
+    let mem = GaussianMembrane(t -> SVector(t, 0.0); n_markers=7, normal=SVector(0.0, 3.0))
+        @test mem.normal ≈ SVector(0.0, 1.0)
+        @test length(mem.xref) == 7
+    end
+end
+
 end

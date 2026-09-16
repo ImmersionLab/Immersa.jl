@@ -99,6 +99,27 @@ Return the number of structural degrees of freedom — one per lumped mass.
 """
 structure_var_count(body::SpringMassBody) = length(body.m)
 
+"""
+    interface_dof(body::SpringMassBody) -> Int
+
+Index of the degree of freedom that drives the fluid interface — the **last**
+mass in the chain.
+
+This follows the convention of the original `ImmersedBodies.jl`, which indexed
+the interface displacement as `χ[end]` throughout. Routing that choice through
+this one function keeps it from being scattered as bare `end` indices, so a
+model with a different interface DOF only has to add a method.
+"""
+interface_dof(body::SpringMassBody) = structure_var_count(body)
+
+"""
+    interface_displacement(body, χ)
+
+The interface displacement `q` carried by the structural state vector `χ`, i.e.
+the entry at [`interface_dof`](@ref).
+"""
+interface_displacement(body::SpringMassBody, χ) = χ[interface_dof(body)]
+
 # ---------------------------------------------------------------------------
 # Operators
 # ---------------------------------------------------------------------------

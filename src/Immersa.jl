@@ -56,6 +56,7 @@ export AbstractBody, AbstractPrescribedBody, StaticBody, MovingBody, GeometricNo
 # Extension points for user-defined structural (deformable) models.
 export AbstractStructuralBody, AbstractStructuralOperators
 export SpringMassBody
+export GaussianMembrane
 export StructureBC
 
 # Immersed boundary problem setup and solvers
@@ -107,6 +108,10 @@ include("body_domain/body_ops/structural_bodies.jl")
 
 # Lumped mass-spring structural model (shares the structural interface above)
 include("body_domain/body_ops/spring_mass_bodies.jl")
+
+# Gaussian membrane kinematics: interface displacement -> marker motion.
+# Pure geometry, composed with a structural model rather than owned by one.
+include("body_domain/body_ops/membrane_kinematics.jl")
 
 # Fluid-domain operators: kinematic (rot/curl/nonlinear), spectral Laplacian, and
 # multidomain multigrid Poisson solver.

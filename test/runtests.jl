@@ -34,6 +34,15 @@ arrays = [Array]
         @testset "constant operators" Tests.test_spring_mass_constant_operators()
         @testset "deferred interface" Tests.test_spring_mass_deferred_interface()
     end
+    @testset "membrane kinematics" verbose = true begin
+        @testset "profile" Tests.test_membrane_profile()
+        @testset "reference recovery" Tests.test_membrane_reference_recovery()
+        @testset "vs ImmersedBodies.jl" Tests.test_membrane_against_old()
+        @testset "jacobian FD" Tests.test_membrane_jacobian_fd()
+        @testset "symmetry" Tests.test_membrane_symmetry()
+        @testset "position vs displacement" Tests.test_membrane_position_vs_displacement()
+        @testset "interface dof" Tests.test_membrane_interface_dof()
+    end
     @testset "operators" begin
         @testset "$δ" for δ in (DeltaYang3S(), DeltaRoma())
             Tests.test_delta_func(δ)
