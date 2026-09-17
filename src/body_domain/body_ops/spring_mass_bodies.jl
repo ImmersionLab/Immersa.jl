@@ -270,3 +270,81 @@ expressed through `k[1]` and `kg` in the stiffness matrix rather than by
 constraining entries of `χ`.
 """
 update_structure_bc!(χ, ::SpringMassBody, i, t) = nothing
+
+# ---------------------------------------------------------------------------
+# Convenience constructors
+# ---------------------------------------------------------------------------
+
+"""
+    diatomic_phononic_material(; n_cell, m, k, kg=(0.0, 0.0), first_spring) -> SpringMassBody
+
+Build a diatomic phononic chain: `n_cell` unit cells of two alternating masses,
+giving `2 n_cell` degrees of freedom.
+
+Odd-numbered DOFs take the first entry of each pair and even-numbered DOFs the
+second, so with `m = (m₁, m₂)`:
+
+    m  = [m₁, m₂, m₁, m₂, …]
+    k  = [k₁, k₂, k₁, k₂, …]
+    kg = [kg₁, kg₂, kg₁, kg₂, …]
+
+`first_spring` controls whether the chain is anchored at its start: when it is
+`false`, `k[1]` is set to zero, detaching the first mass from ground (recall that
+`A[1,1] = 1` couples DOF 1 to ground through `k[1]`). Nothing else changes.
+
+Because the count is always even, the interface degree of freedom — the last one,
+see [`interface_dof`](@ref) — always carries the *second* member of each pair.
+
+Compose the result with a [`GaussianMembrane`](@ref) to obtain an FSI-ready
+`SpringMassMembraneBody`.
+
+# Arguments
+- `n_cell::Int`         : Number of unit cells; the chain has `2 n_cell` DOFs.
+- `m::NTuple{2}`        : The two alternating masses.
+- `k::NTuple{2}`        : The two alternating coupling stiffnesses.
+- `kg::NTuple{2}`       : The two alternating grounding stiffnesses (default `(0, 0)`).
+- `first_spring::Bool`  : Whether the first mass is grounded through `k[1]`.
+
+!!! note "Ported signature"
+    The original `ImmersedBodies.jl` `diatomic_phononic_material` took a
+    `Segments` as its first argument and forwarded it to a constructor that
+    required a callable curve plus a mandatory `ds`, so it could not be called
+    successfully. The parameter expansion below is that function's, unchanged;
+    only the signature is made workable. Geometry is supplied separately, by
+    composing with a membrane.
+"""
+function diatomic_phononic_material(;
+    n_cell::Integer,
+    m::NTuple{2,<:Real},
+    k::NTuple{2,<:Real},
+    kg::NTuple{2,<:Real}=(0.0, 0.0),
+    first_spring::Bool,
+)
+    n_cell >= 1 || throw(ArgumentError("need at least one unit cell; got n_cell=$n_cell"))
+
+    T = promote_type(eltype(m), eltype(k), eltype(kg), Float64)
+    n_spring = 2 * n_cell
+
+    mvec = Vector{T}(undef, n_spring)
+    kvec = Vector{T}(undef, n_spring)
+    kgvec = Vector{T}(undef, n_spring)
+
+    (m1, m2) = m
+    (k1, k2) = k
+    (kg1, kg2) = kg
+    for i1 in 1:2:n_spring
+        i2 = i1 + 1
+        mvec[i1] = m1
+        mvec[i2] = m2
+        kvec[i1] = k1
+        kvec[i2] = k2
+        kgvec[i1] = kg1
+        kgvec[i2] = kg2
+    end
+
+    if !first_spring
+        kvec[1] = zero(T)
+    end
+
+    SpringMassBody(; m=mvec, k=kvec, kg=kgvec)
+end

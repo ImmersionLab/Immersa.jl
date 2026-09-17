@@ -393,3 +393,37 @@ function fluid_to_structure_force!(
 
     f_structure
 end
+
+"""
+    diatomic_phononic_material(curve; ds, align_normal, n_cell, m, k, kg=(0.0, 0.0),
+                               first_spring, prescribed=NothingBody())
+
+Build a complete FSI-ready diatomic phononic membrane in one call.
+
+A thin convenience wrapper that composes the three existing layers and adds no
+new behaviour of its own:
+
+  - the chain from [`diatomic_phononic_material`](@ref) (dynamics),
+  - the membrane from [`GaussianMembrane`](@ref) (kinematics),
+  - joined into a [`SpringMassMembraneBody`](@ref) (FSI coupling).
+
+This is the call the original `ImmersedBodies.jl` helper was meant to provide.
+Use the layered form directly whenever finer control is wanted.
+"""
+function diatomic_phononic_material(
+    curve;
+    ds,
+    align_normal,
+    n_cell,
+    m,
+    k,
+    kg=(0.0, 0.0),
+    first_spring,
+    sample=500,
+    prescribed=NothingBody(),
+)
+    structure = diatomic_phononic_material(; n_cell, m, k, kg, first_spring)
+    membrane = GaussianMembrane(curve; ds, align_normal, sample)
+
+    SpringMassMembraneBody(; structure, membrane, prescribed)
+end

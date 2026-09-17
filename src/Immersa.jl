@@ -58,6 +58,7 @@ export AbstractStructuralBody, AbstractStructuralOperators
 export SpringMassBody
 export GaussianMembrane
 export SpringMassMembraneBody
+export diatomic_phononic_material
 export StructureBC
 
 # Immersed boundary problem setup and solvers

@@ -184,11 +184,21 @@ which supplies `q` through its interface degree of freedom.
 - `xref::V`              : Reference marker positions, equally spaced by arclength.
 
 # Constructor
-    GaussianMembrane(curve; n_markers, normal, sample=500)
+    GaussianMembrane(curve; n_markers | ds, normal | align_normal, sample=500)
 
-`curve(s)` must return something convertible to an `SVector{2}`. `normal` is
-normalised. `sample` sets the resolution used for the undeformed arclength, and
-matches the original implementation's default.
+`curve(s)` must return something convertible to an `SVector{2}`. Give exactly one
+of each pair:
+
+- `n_markers` — an explicit marker count; or `ds` — a target spacing, from which
+  the count follows the original `partition` rule for an open curve,
+  `round(Int, arclength/ds) + 1`.
+- `normal` — the interface direction given outright (normalised here); or
+  `align_normal` — a direction to *agree with*, from which the normal is derived
+  from the reference polyline's secants (see [`_membrane_normals`](@ref)). The
+  latter is the convenience path of the original `SpringedMembrane` constructor.
+
+`sample` sets the resolution used for the undeformed arclength, and matches the
+original implementation's default.
 """
 struct GaussianMembrane{T,C,V<:AbstractVector{SVector{2,T}}}
     curve::C
@@ -197,23 +207,114 @@ struct GaussianMembrane{T,C,V<:AbstractVector{SVector{2,T}}}
     xref::V
 end
 
-function GaussianMembrane(curve; n_markers::Integer, normal, sample=500)
-    n_markers > 1 ||
-        throw(ArgumentError("a membrane needs at least two markers; got $n_markers"))
+function GaussianMembrane(
+    curve; n_markers=nothing, ds=nothing, normal=nothing, align_normal=nothing, sample=500
+)
+    (n_markers === nothing) == (ds === nothing) && throw(
+        ArgumentError("give exactly one of `n_markers` or `ds` to set the marker count"),
+    )
+    (normal === nothing) == (align_normal === nothing) && throw(
+        ArgumentError("give exactly one of `normal` or `align_normal` to set the normal"),
+    )
 
-    nrm = SVector{2}(normal)
-    norm(nrm) > 0 || throw(ArgumentError("`normal` must be a nonzero vector"))
-    nrm = nrm / norm(nrm)
+    # An explicit normal fixes the scalar type, as it did before this
+    # constructor grew the `align_normal` mode; the secant-derived normal is
+    # computed from the reference markers and is always Float64.
+    nrm0 = if normal === nothing
+        nothing
+    else
+        v = SVector{2}(normal)
+        norm(v) > 0 || throw(ArgumentError("`normal` must be a nonzero vector"))
+        v / norm(v)
+    end
+    T = nrm0 === nothing ? Float64 : eltype(nrm0)
 
-    T = eltype(nrm)
     f = let curve = curve
         s -> SVector{2,T}(curve(s))
     end
-
     s_undef_end = _curve_arclength(f; sample)
-    xref = _distribute_by_arclength(f, n_markers; sample=16 * n_markers)
+
+    nb = if n_markers === nothing
+        ds > 0 || throw(ArgumentError("marker spacing `ds` must be positive; got $ds"))
+        # The original's `partition` rule for an open curve.
+        round(Int, s_undef_end / ds) + 1
+    else
+        n_markers
+    end
+    nb > 1 || throw(ArgumentError("a membrane needs at least two markers; got $nb"))
+
+    xref = _distribute_by_arclength(f, nb; sample=16 * nb)
+    nrm = nrm0 === nothing ? last(_membrane_normals(xref, align_normal)) : nrm0
 
     GaussianMembrane(f, nrm, T(s_undef_end), xref)
+end
+
+"""
+    _membrane_normals(xref, align_normal) -> (normals, spring_normal)
+
+Per-marker unit normals of the reference polyline, and the single direction the
+interface displacement acts along.
+
+Ported from the `SpringedMembrane` constructor of `ImmersedBodies.jl`. Normals
+are the unit secants rotated by +90°, `(x, y) -> (-y, x)`, using a forward
+secant at the first marker, a backward secant at the last, and a central secant
+in between. The whole set is flipped if the normal at the *middle segment*
+opposes `align_normal`, so a curve whose orientation varies still gets one
+consistent global sign.
+
+`spring_normal` is taken at index `nb ÷ 2` — integer division, reproducing the
+original's `normals[end ÷ 2, :]`. For an odd marker count that is one short of
+the true midpoint (index 4 of 9, not 5); this is preserved deliberately.
+"""
+function _membrane_normals(xref::AbstractVector{SVector{2,T}}, align_normal) where {T}
+    nb = length(xref)
+    nb > 1 || throw(ArgumentError("need at least two markers to define a normal"))
+
+    rotate(v) = SVector{2,T}(-v[2], v[1])
+    function secant(i1, i2)
+        d = xref[i2] - xref[i1]
+        n = norm(d)
+        n > 0 || throw(ArgumentError("coincident markers at indices $i1, $i2"))
+        d / n
+    end
+
+    a = SVector{2,T}(align_normal)
+    i_mid = nb ÷ 2
+    flip = dot(rotate(secant(i_mid, i_mid + 1)), a) < 0
+    oriented(i1, i2) = flip ? -rotate(secant(i1, i2)) : rotate(secant(i1, i2))
+
+    normals = Vector{SVector{2,T}}(undef, nb)
+    normals[1] = oriented(1, 2)
+    normals[nb] = oriented(nb - 1, nb)
+    for i in 2:(nb-1)
+        normals[i] = oriented(i - 1, i + 1)
+    end
+
+    (normals, normals[i_mid])
+end
+
+"""
+    membrane_normals(membrane) -> Vector{SVector{2}}
+
+Per-marker unit normals of the membrane's reference geometry, oriented to agree
+with the membrane's interface normal.
+"""
+membrane_normals(membrane::GaussianMembrane) =
+    first(_membrane_normals(membrane.xref, membrane.normal))
+
+"""
+    reference_panel_lengths(membrane) -> Vector
+
+Reference panel lengths of the undeformed membrane, using the same convention as
+the deformed lengths that `update_structure!` writes into `points.ds`: forward
+differences with the trailing entry repeating its neighbour.
+"""
+function reference_panel_lengths(membrane::GaussianMembrane)
+    x = membrane.xref
+    n = length(x)
+    ds = [norm(x[i+1] - x[i]) for i in 1:(n-1)]
+    push!(ds, ds[end])
+    ds
 end
 
 """

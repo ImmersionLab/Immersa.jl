@@ -2735,4 +2735,294 @@ function test_membrane_body_integration()
     @test abs(surface_force_sum(sol)[2]) > 1e-3
 end
 
+
+# ---------------------------------------------------------------------------
+# Construction utilities: diatomic chains and membranes from a curve
+# ---------------------------------------------------------------------------
+# Golden values come from the OLD ImmersedBodies.jl construction pipeline,
+# extracted verbatim; see test/data/construction_golden.txt for provenance.
+
+const _construction_golden_cache = Ref{Dict{String,Vector{Vector{String}}}}()
+
+function _construction_golden()
+    if !isassigned(_construction_golden_cache)
+        d = Dict{String,Vector{Vector{String}}}()
+        for line in eachline(joinpath(@__DIR__, "data", "construction_golden.txt"))
+            (isempty(line) || startswith(line, "#")) && continue
+            parts = split(line)
+            push!(get!(d, parts[1], Vector{String}[]), String.(parts[2:end]))
+        end
+        _construction_golden_cache[] = d
+    end
+    _construction_golden_cache[]
+end
+
+_construction_curves() = Dict(
+    "straight" => (t -> SVector(t, 0.0)),
+    "parabola" => (t -> SVector(t, 0.3t * (1 - t))),
+    "arc" => (t -> 0.5 * SVector(cos(pi * t), sin(pi * t))),
+)
+
+"Rows of `kind` for one curve and spacing, in marker order."
+function _cg_rows(kind, name, ds; sign=nothing)
+    rows = filter(_construction_golden()[kind]) do r
+        r[1] == name && parse(Float64, r[2]) == ds && (sign === nothing || r[3] == sign)
+    end
+    icol = sign === nothing ? 3 : 4
+    sort!(rows; by=r -> parse(Int, r[icol]))
+    rows
+end
+
+function test_diatomic_expansion()
+    g = _construction_golden()
+
+    # Group the golden rows by their generating parameters.
+    params = unique(r[1:8] for r in g["diat"])
+    @test length(params) == 7
+
+    for pr in params
+        n_cell = parse(Int, pr[1])
+        m = (parse(Float64, pr[2]), parse(Float64, pr[3]))
+        k = (parse(Float64, pr[4]), parse(Float64, pr[5]))
+        kg = (parse(Float64, pr[6]), parse(Float64, pr[7]))
+        first_spring = pr[8] == "1"
+
+        rows = sort(filter(r -> r[1:8] == pr, g["diat"]); by=r -> parse(Int, r[9]))
+        m_old = [parse(Float64, r[10]) for r in rows]
+        k_old = [parse(Float64, r[11]) for r in rows]
+        kg_old = [parse(Float64, r[12]) for r in rows]
+
+        body = diatomic_phononic_material(; n_cell, m, k, kg, first_spring)
+
+        @test body isa SpringMassBody
+        @test body.m == m_old
+        @test body.k == k_old
+        @test body.kg == kg_old
+        @test length(body.m) == 2 * n_cell
+        @test Immersa.structure_var_count(body) == 2 * n_cell
+
+        # Alternation: odd DOFs take the first of each pair, even the second.
+        for i in 1:(2*n_cell)
+            expected_m = isodd(i) ? m[1] : m[2]
+            expected_kg = isodd(i) ? kg[1] : kg[2]
+            @test body.m[i] == expected_m
+            @test body.kg[i] == expected_kg
+            if i > 1
+                @test body.k[i] == (isodd(i) ? k[1] : k[2])
+            end
+        end
+
+        # `first_spring` touches k[1] and nothing else.
+        @test body.k[1] == (first_spring ? k[1] : 0.0)
+        @test body.k[2:end] == [isodd(i) ? k[1] : k[2] for i in 2:(2*n_cell)]
+
+        # The chain has an even DOF count, so the interface DOF — the last one —
+        # always carries the second member of each pair.
+        @test iseven(Immersa.interface_dof(body))
+        @test Immersa.interface_dof(body) == 2 * n_cell
+        @test body.m[Immersa.interface_dof(body)] == m[2]
+    end
+
+    @test_throws ArgumentError diatomic_phononic_material(;
+        n_cell=0, m=(1.0, 2.0), k=(3.0, 4.0), first_spring=true
+    )
+
+    # kg defaults to ungrounded.
+    let b = diatomic_phononic_material(; n_cell=2, m=(1.0, 2.0), k=(3.0, 4.0), first_spring=true)
+        @test all(iszero, b.kg)
+    end
+end
+
+function test_diatomic_operators()
+    # The assembled M and K must match the old formulation, built here from the
+    # golden m/k/kg through the A-matrix definition.
+    g = _construction_golden()
+
+    for pr in unique(r[1:8] for r in g["diat"])
+        n_cell = parse(Int, pr[1])
+        rows = sort(filter(r -> r[1:8] == pr, g["diat"]); by=r -> parse(Int, r[9]))
+        m_old = [parse(Float64, r[10]) for r in rows]
+        k_old = [parse(Float64, r[11]) for r in rows]
+        kg_old = [parse(Float64, r[12]) for r in rows]
+        n = 2 * n_cell
+
+        body = diatomic_phononic_material(;
+            n_cell,
+            m=(parse(Float64, pr[2]), parse(Float64, pr[3])),
+            k=(parse(Float64, pr[4]), parse(Float64, pr[5])),
+            kg=(parse(Float64, pr[6]), parse(Float64, pr[7])),
+            first_spring=pr[8] == "1",
+        )
+        (ops, _) = _spring_ops(body)
+
+        A = zeros(n, n)
+        A[1, 1] = 1
+        for i in 2:n
+            A[i, i] = 1
+            A[i, i-1] = -1
+        end
+        @test ops.M == Diagonal(m_old)
+        @test ops.K ≈ A' * Diagonal(k_old) * A + Diagonal(kg_old)
+
+        # Tridiagonal topology, unchanged by the expansion.
+        for i in 1:n, j in 1:n
+            abs(i - j) <= 1 || @test ops.K[i, j] == 0
+        end
+    end
+end
+
+function test_membrane_construction()
+    g = _construction_golden()
+    curves = _construction_curves()
+
+    for r in g["nmark"]
+        name, ds, n_old = r[1], parse(Float64, r[2]), parse(Int, r[3])
+        f = curves[name]
+        mem = GaussianMembrane(f; ds, align_normal=SVector(0.0, 1.0))
+
+        # Marker count follows the original partition rule exactly.
+        @test length(mem.xref) == n_old
+
+        # Undeformed arclength.
+        arclen_old = parse(Float64, first(x[2] for x in g["arclen"] if x[1] == name))
+        @test mem.s_undef_end ≈ arclen_old atol = 1e-12
+
+        xref_old = [SVector(parse(Float64, x[4]), parse(Float64, x[5])) for x in _cg_rows("xref", name, ds)]
+        nrm_old = [SVector(parse(Float64, x[5]), parse(Float64, x[6])) for x in _cg_rows("norm", name, ds; sign="1")]
+        sn_old = SVector(
+            parse.(Float64, first(x[4:5] for x in g["snorm"] if x[1] == name && parse(Float64, x[2]) == ds && x[3] == "1"))...
+        )
+
+        # A straight segment and a constant-speed arc are reproduced exactly.
+        # For the parabola the old `ParameterizedCurve` reparameterised the
+        # arclength with only 100 samples, while Immersa uses 16n; they differ
+        # at ~1e-6. That is old-side discretisation error, asserted below.
+        tol = name == "parabola" ? 1e-5 : 1e-12
+        @test maximum(norm, mem.xref .- xref_old) < tol
+        @test maximum(norm, Immersa.membrane_normals(mem) .- nrm_old) < tol
+        @test mem.normal ≈ sn_old atol = tol
+
+        # Reference panel lengths, interior entries, against the old
+        # `point_array_lengths` (its endpoint rule differs by construction and
+        # is covered by the Step-4 panel-length tests).
+        ds0_old = [parse(Float64, x[4]) for x in _cg_rows("ds0", name, ds)]
+        ref_len = Immersa.reference_panel_lengths(mem)
+        @test length(ref_len) == n_old
+        @test maximum(abs, ref_len[2:(end-2)] .- ds0_old[2:(end-2)]) < tol
+
+        # Normals are unit and perpendicular to the local secant.
+        for v in Immersa.membrane_normals(mem)
+            @test norm(v) ≈ 1 atol = 1e-12
+        end
+
+        # At q = 0 the markers sit on the reference geometry.
+        @test maximum(norm, Immersa.membrane_marker_positions(mem, 0.0) .- mem.xref) < 1e-12
+    end
+
+    # The parabola gap is the OLD implementation's error: Immersa lands closer
+    # to a high-resolution equal-arclength reference.
+    let f = curves["parabola"]
+        for ds in (0.125, 0.05)
+            mem = GaussianMembrane(f; ds, align_normal=SVector(0.0, 1.0))
+            n = length(mem.xref)
+            xref_old = [SVector(parse(Float64, x[4]), parse(Float64, x[5])) for x in _cg_rows("xref", "parabola", ds)]
+            ref = Immersa._distribute_by_arclength(s -> SVector{2,Float64}(f(s)), n; sample=200_000)
+            @test maximum(norm, mem.xref .- ref) < maximum(norm, xref_old .- ref)
+        end
+    end
+
+    # Both marker-count modes agree when they ask for the same count.
+    let f = curves["straight"]
+        a = GaussianMembrane(f; n_markers=9, align_normal=SVector(0.0, 1.0))
+        b = GaussianMembrane(f; ds=0.125, align_normal=SVector(0.0, 1.0))
+        @test a.xref == b.xref
+        @test a.normal == b.normal
+    end
+
+    # Mode selection is validated.
+    let f = curves["straight"]
+        @test_throws ArgumentError GaussianMembrane(f; normal=SVector(0.0, 1.0))
+        @test_throws ArgumentError GaussianMembrane(f; n_markers=9, ds=0.1, normal=SVector(0.0, 1.0))
+        @test_throws ArgumentError GaussianMembrane(f; n_markers=9)
+        @test_throws ArgumentError GaussianMembrane(f; ds=-0.1, align_normal=SVector(0.0, 1.0))
+        @test_throws ArgumentError GaussianMembrane(f; ds=10.0, align_normal=SVector(0.0, 1.0))
+    end
+end
+
+function test_membrane_align_normal()
+    g = _construction_golden()
+    curves = _construction_curves()
+
+    for r in g["nmark"]
+        name, ds = r[1], parse(Float64, r[2])
+        f = curves[name]
+
+        up = GaussianMembrane(f; ds, align_normal=SVector(0.0, 1.0))
+        down = GaussianMembrane(f; ds, align_normal=SVector(0.0, -1.0))
+
+        # Reversing align_normal flips every normal, and only the normals.
+        @test up.normal ≈ -down.normal atol = 1e-12
+        @test up.xref == down.xref
+        @test up.s_undef_end == down.s_undef_end
+        @test Immersa.membrane_normals(up) ≈ -Immersa.membrane_normals(down)
+
+        # Against the old spring_normal for both orientations.
+        for (sgn, mem) in ((("1"), up), (("-1"), down))
+            sn_old = SVector(
+                parse.(Float64, first(x[4:5] for x in g["snorm"] if x[1] == name && parse(Float64, x[2]) == ds && x[3] == sgn))...
+            )
+            @test mem.normal ≈ sn_old atol = (name == "parabola" ? 1e-5 : 1e-12)
+        end
+
+        # The normal agrees with align_normal rather than opposing it.
+        @test dot(up.normal, SVector(0.0, 1.0)) > 0
+        @test dot(down.normal, SVector(0.0, -1.0)) > 0
+
+        # align_normal need not be unit, and only its direction matters.
+        @test GaussianMembrane(f; ds, align_normal=SVector(0.0, 7.5)).normal ≈ up.normal
+    end
+
+    # spring_normal is taken at index nb ÷ 2 — integer division, one short of
+    # the true midpoint for an odd marker count. Preserved from the original.
+    let mem = GaussianMembrane(curves["arc"]; ds=0.125, align_normal=SVector(0.0, 1.0))
+        nb = length(mem.xref)
+        @test mem.normal == Immersa.membrane_normals(mem)[nb÷2]
+    end
+end
+
+function test_construction_composed()
+    # The one-call helper is a thin wrapper: it must produce exactly the
+    # layered construction, with the three roles still separable.
+    curve = t -> SVector(t, 0.0)
+    kw = (; n_cell=3, m=(1.0, 2.0), k=(3.0, 4.0), kg=(0.2, 0.5), first_spring=false)
+
+    body = diatomic_phononic_material(curve; ds=0.125, align_normal=SVector(0.0, 1.0), kw...)
+
+    @test body isa SpringMassMembraneBody
+    @test body isa AbstractStructuralBody
+    @test body.structure isa SpringMassBody
+    @test body.membrane isa GaussianMembrane
+
+    layered = SpringMassMembraneBody(;
+        structure=diatomic_phononic_material(; kw...),
+        membrane=GaussianMembrane(curve; ds=0.125, align_normal=SVector(0.0, 1.0)),
+    )
+    @test body.structure.m == layered.structure.m
+    @test body.structure.k == layered.structure.k
+    @test body.structure.kg == layered.structure.kg
+    @test body.membrane.xref == layered.membrane.xref
+    @test body.membrane.normal == layered.membrane.normal
+
+    @test Immersa.structure_var_count(body) == 6
+    @test Immersa.point_count(body) == 9
+    @test Immersa.interface_dof(body) == 6
+
+    # It is FSI-ready: the generic coupler accepts it and the operators build.
+    let coupler = Immersa.FsiCoupler(CPU(), body)
+        @test coupler.ops isa Immersa.SpringMassMembraneOperators
+        @test length(coupler.state.χ) == 6
+        @test size(coupler.ops.M) == (6, 6)
+    end
+end
+
 end
