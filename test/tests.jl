@@ -2299,4 +2299,440 @@ function test_membrane_interface_dof()
     end
 end
 
+
+# ---------------------------------------------------------------------------
+# Composed spring-mass + Gaussian membrane body (FSI coupling)
+# ---------------------------------------------------------------------------
+# Golden values come from the OLD ImmersedBodies.jl coupling maps
+# (spring_to_fluid_offset / fluid_to_spring_force); see
+# test/data/membrane_coupling_golden.txt for provenance.
+
+const _MB_NB = 9    # membrane markers
+const _MB_NS = 4    # springs; interface DOF is the last one
+
+const _coupling_golden_cache = Ref{Dict{String,Vector{Vector{String}}}}()
+
+function _coupling_golden()
+    if !isassigned(_coupling_golden_cache)
+        d = Dict{String,Vector{Vector{String}}}()
+        for line in eachline(joinpath(@__DIR__, "data", "membrane_coupling_golden.txt"))
+            (isempty(line) || startswith(line, "#")) && continue
+            parts = split(line)
+            push!(get!(d, parts[1], Vector{String}[]), String.(parts[2:end]))
+        end
+        _coupling_golden_cache[] = d
+    end
+    _coupling_golden_cache[]
+end
+
+"""
+    _mb_force_case(name)
+
+The marker force fields the legacy golden values were generated from.
+"""
+function _mb_force_case(name)
+    nb = _MB_NB
+    name == "unit_normal" && return [SVector(0.0, 1.0) for _ in 1:nb]
+    name == "unit_tangent" && return [SVector(1.0, 0.0) for _ in 1:nb]
+    name == "ramp_normal" && return [SVector(0.0, Float64(i)) for i in 1:nb]
+    name == "mixed" &&
+        return [SVector(0.5i, v) for (i, v) in zip(1:nb, range(-1, 1, nb))]
+    name == "endpoint_weighted" &&
+        return [SVector(0.0, i == nb ? 10.0 : 1.0) for i in 1:nb]
+    error("unknown force case $name")
+end
+
+"Legacy panel lengths at interface displacement `q`, in marker order."
+function _golden_len(q)
+    rows = filter(r -> parse(Float64, r[1]) == q, _coupling_golden()["len"])
+    sort!(rows; by=r -> parse(Int, r[2]))
+    [parse(Float64, r[3]) for r in rows]
+end
+
+_mb_structure() =
+    SpringMassBody(; m=[2.0, 3.0, 5.0, 7.0], k=[11.0, 13.0, 17.0, 19.0], kg=[23.0, 29.0, 31.0, 37.0])
+
+function _mb_body(; prescribed=Immersa.NothingBody())
+    SpringMassMembraneBody(;
+        structure=_mb_structure(), membrane=_straight_membrane(; n_markers=_MB_NB), prescribed
+    )
+end
+
+"""
+    _mb_setup(body, q; dt)
+
+Build operators, body points and a structural state carrying interface
+displacement `q`, initialised the way `initial_sol` does.
+"""
+function _mb_setup(body, q; dt=0.01)
+    ops = Immersa.structural_operators(CPU(), body)
+    points = Immersa.BodyPoints{2,Float64}(CPU(), Immersa.point_count(body))
+    state = Immersa.StructuralState{Float64}(CPU(), Immersa.structure_var_count(body))
+    state.χ[Immersa.interface_dof(body)] = q
+    Immersa.update_structure!(points, state, body, ops, 0, 0.0)
+    Immersa.init_structure_operators!(ops, body, points, state, dt)
+    (ops, points, state)
+end
+
+function test_membrane_body_composition()
+    body = _mb_body()
+
+    @test SpringMassMembraneBody <: AbstractStructuralBody
+    @test body isa AbstractStructuralBody
+
+    # Structural queries delegate to the contained chain.
+    @test Immersa.structural_scalar_type(body) === Float64
+    @test Immersa.structure_var_count(body) == _MB_NS
+    @test Immersa.interface_dof(body) == _MB_NS
+    @test Immersa.interface_displacement(body, collect(1.0:_MB_NS)) == _MB_NS
+
+    # Geometric queries come from the membrane.
+    @test Immersa.deforming_point_count(body) == _MB_NB
+    @test Immersa.deforming_point_range(body) == 1:_MB_NB
+    @test Immersa.point_count(body) == _MB_NB
+    @test isempty(Immersa.prescribed_point_range(body))
+    @test Immersa.prescribed_body(body) === body.prescribed
+
+    # (1) The structural operators are literally the contained body's — not a
+    # copy that could drift out of step.
+    (ops, _, state) = _mb_setup(body, 0.1)
+    @test ops isa AbstractStructuralOperators
+    inner = ops.structure
+    @test inner isa Immersa.SpringMassOperators
+    @test ops.M === inner.M
+    @test ops.K === inner.K
+    @test ops.Fint === inner.Fint
+    @test ops.Khat === inner.Khat
+
+    # ...and they equal what the bare SpringMassBody produces on its own.
+    let (sops, _) = _spring_ops(_mb_structure(); χ=copy(state.χ))
+        @test ops.M == sops.M
+        @test ops.K == sops.K
+        @test ops.Fint == sops.Fint
+        rhs = [1.0, -2.0, 3.0, -4.0]
+        @test ops.Khat \ rhs ≈ sops.Khat \ rhs
+    end
+
+    # A prescribed sub-body extends the point count through the same accessor
+    # the generic solver uses, with no special case in the solver.
+    let sub = StaticBody([SVector(-0.2, 0.0), SVector(-0.1, 0.0)], [0.1, 0.1]),
+        b2 = _mb_body(; prescribed=sub)
+
+        @test Immersa.prescribed_body(b2) === sub
+        @test Immersa.point_count(b2) == _MB_NB + 2
+        @test Immersa.deforming_point_range(b2) == 1:_MB_NB
+        @test Immersa.prescribed_point_range(b2) == (_MB_NB+1):(_MB_NB+2)
+    end
+end
+
+function test_membrane_body_structure_to_fluid()
+    body = _mb_body()
+    g = _coupling_golden()
+    qs = unique(parse(Float64, r[1]) for r in g["offset"])
+
+    for q in qs
+        (ops, points, _) = _mb_setup(body, q)
+
+        for δq in unique(parse(Float64, r[2]) for r in g["offset"] if parse(Float64, r[1]) == q)
+            x = zeros(SVector{2,Float64}, _MB_NB)
+            xs = zeros(_MB_NS)
+            xs[Immersa.interface_dof(body)] = δq
+            Immersa.structure_to_fluid_displacement!(x, xs, body, ops)
+
+            # (2) Point-by-point against the old spring_to_fluid_offset. The
+            # tolerance carries the ε = 1e-5 Jacobian round-off scaled by δq.
+            for r in g["offset"]
+                (parse(Float64, r[1]) == q && parse(Float64, r[2]) == δq) || continue
+                i = parse(Int, r[3])
+                @test x[i] ≈ SVector(parse(Float64, r[4]), parse(Float64, r[5])) atol = 1e-8
+            end
+
+            # It is exactly the cached Jacobian scaled by the interface increment.
+            @test x ≈ ops.weights .* δq
+        end
+
+        # (3) Only the interface DOF moves the membrane.
+        for dof in 1:(_MB_NS-1)
+            x = fill(SVector(99.0, 99.0), _MB_NB)
+            xs = zeros(_MB_NS)
+            xs[dof] = 1.0
+            Immersa.structure_to_fluid_displacement!(x, xs, body, ops)
+            @test all(iszero, x)
+        end
+
+        # Linearity in the interface increment.
+        let x1 = zeros(SVector{2,Float64}, _MB_NB), x2 = similar(x1)
+            a = zeros(_MB_NS); a[Immersa.interface_dof(body)] = 1.0
+            b = zeros(_MB_NS); b[Immersa.interface_dof(body)] = 3.0
+            Immersa.structure_to_fluid_displacement!(x1, a, body, ops)
+            Immersa.structure_to_fluid_displacement!(x2, b, body, ops)
+            @test x2 ≈ 3 .* x1
+        end
+    end
+end
+
+function test_membrane_body_panel_lengths()
+    # Immersa uses the current deformed length for every panel, including the
+    # trailing one (ds[end] = ds[end-1]). The legacy `recalculate_lengths!`
+    # refreshes only 1:n-1 and leaves the last entry at the UNDEFORMED
+    # reference length. That divergence is intentional — points.ds also feeds
+    # f_to_f_tilde! and the redistribution weights, which need current geometry
+    # — so it is asserted here rather than absorbed into a tolerance.
+    body = _mb_body()
+    g = _coupling_golden()
+
+    for q in unique(parse(Float64, r[1]) for r in g["len"])
+        (_, points, _) = _mb_setup(body, q)
+        legacy = _golden_len(q)
+
+        # Interior panels: identical to the legacy values, to round-off.
+        for j in 1:(_MB_NB-1)
+            @test points.ds[j] ≈ legacy[j] atol = 1e-12
+        end
+
+        # Trailing panel: Immersa carries the deformed length, legacy the
+        # reference one. They coincide only for the undeformed membrane.
+        @test points.ds[end] == points.ds[end-1]
+        if q == 0
+            @test points.ds[end] ≈ legacy[end] atol = 1e-12
+        else
+            @test points.ds[end] != legacy[end]
+            # Legacy keeps the undeformed reference length throughout.
+            @test legacy[end] ≈ norm(body.membrane.xref[end] - body.membrane.xref[end-1]) atol = 1e-12
+            # Deflection stretches the membrane, so Immersa's is the larger.
+            @test points.ds[end] > legacy[end]
+        end
+    end
+end
+
+function test_membrane_body_force_formula()
+    # The coupling FORMULA on its own, with identical panel lengths on both
+    # sides: this isolates F_CS = Σ (f_j · n) Δs_j from any geometry
+    # difference, and must agree with the legacy expression to round-off.
+    body = _mb_body()
+    g = _coupling_golden()
+    idof = Immersa.interface_dof(body)
+
+    fixed_ds = [parse(Float64, r[2]) for r in sort(g["fixedds"]; by=r -> parse(Int, r[1]))]
+    @test length(fixed_ds) == _MB_NB
+
+    (ops, _, _) = _mb_setup(body, 0.2)
+    # Inject the shared lengths so both sides integrate over the same weights.
+    copyto!(ops.ds, fixed_ds)
+
+    fs = zeros(_MB_NS)
+    maxerr = 0.0
+    for r in g["fcs_fixedds"]
+        f = _mb_force_case(r[1])
+        Immersa.fluid_to_structure_force!(fs, f, body, ops)
+        expected = parse(Float64, r[2])
+        @test fs[idof] ≈ expected atol = 1e-13
+        maxerr = max(maxerr, abs(fs[idof] - expected))
+        @test all(iszero, fs[1:(idof-1)])
+    end
+    # With shared weights the agreement is at round-off, not merely close.
+    @test maxerr < 1e-14
+end
+
+function test_membrane_body_fluid_to_structure()
+    # The FULL old-vs-new mapping, with each side using its own panel lengths.
+    # The only admissible difference is the trailing-panel convention, and that
+    # is asserted as an exact identity rather than given a loose tolerance.
+    body = _mb_body()
+    g = _coupling_golden()
+    n̂ = body.membrane.normal
+    idof = Immersa.interface_dof(body)
+
+    for q in unique(parse(Float64, r[1]) for r in g["fcs"])
+        (ops, points, _) = _mb_setup(body, q)
+        legacy_ds = _golden_len(q)
+        fs = zeros(_MB_NS)
+
+        for r in g["fcs"]
+            parse(Float64, r[1]) == q || continue
+            f = _mb_force_case(r[2])
+            Immersa.fluid_to_structure_force!(fs, f, body, ops)
+            legacy = parse(Float64, r[3])
+
+            # Immersa's own value, from its own lengths.
+            hand = sum(j -> dot(f[j], n̂) * points.ds[j], 1:_MB_NB)
+            @test fs[idof] ≈ hand atol = 1e-12
+
+            # The whole old-vs-new gap is the trailing panel, exactly.
+            endpoint_term = dot(f[end], n̂) * (points.ds[end] - legacy_ds[end])
+            @test (fs[idof] - legacy) ≈ endpoint_term atol = 1e-12
+
+            # For an undeformed membrane the lengths coincide, so the mapping
+            # reproduces the legacy value outright.
+            if q == 0
+                @test fs[idof] ≈ legacy atol = 1e-12
+            end
+
+            # (5) Every non-interface entry is exactly zero.
+            @test all(iszero, fs[1:(idof-1)])
+            @test count(!iszero, fs) <= 1
+        end
+
+        # (6) Sign convention: force along +n loads the interface DOF
+        # positively, along -n negatively, and a purely tangential load not at
+        # all.
+        let ds_total = sum(points.ds)
+            Immersa.fluid_to_structure_force!(fs, [n̂ for _ in 1:_MB_NB], body, ops)
+            @test fs[idof] > 0
+            @test fs[idof] ≈ ds_total atol = 1e-12
+
+            Immersa.fluid_to_structure_force!(fs, [-n̂ for _ in 1:_MB_NB], body, ops)
+            @test fs[idof] < 0
+            @test fs[idof] ≈ -ds_total atol = 1e-12
+
+            t̂ = SVector(-n̂[2], n̂[1])
+            Immersa.fluid_to_structure_force!(fs, [t̂ for _ in 1:_MB_NB], body, ops)
+            @test fs[idof] ≈ 0 atol = 1e-14
+        end
+
+        # Physical consistency: the input is a traction (force per unit length),
+        # so integrating it must reproduce the normal component of the total
+        # force on the membrane.
+        let forces = [SVector(0.3j, 1.0 - 0.1j) for j in 1:_MB_NB],
+            tractions = [forces[j] / points.ds[j] for j in 1:_MB_NB]
+
+            Immersa.fluid_to_structure_force!(fs, tractions, body, ops)
+            @test fs[idof] ≈ dot(sum(forces), n̂) atol = 1e-10
+        end
+    end
+end
+
+function test_membrane_body_update_structure()
+    body = _mb_body()
+
+    for q in (0.0, 0.05, 0.2, -0.2)
+        (ops, points, state) = _mb_setup(body, q)
+
+        # (7) Marker positions are the validated equal-deformed-arclength
+        # mapping, not xref + J q.
+        expected = Immersa.membrane_marker_positions(body.membrane, q; n=_MB_NB)
+        @test points.x ≈ expected
+        if q != 0
+            approx = body.membrane.xref .+ ops.weights .* q
+            @test maximum(norm, points.x .- approx) > 1e-4
+        end
+
+        # Panel lengths follow the deformed geometry, with Immersa's trailing
+        # panel convention.
+        for j in 1:(_MB_NB-1)
+            @test points.ds[j] ≈ norm(points.x[j+1] - points.x[j])
+        end
+        @test points.ds[end] == points.ds[end-1]
+
+        # Velocities are the Jacobian mapping applied to the interface rate.
+        let qdot = 2.5
+            state.ζ[Immersa.interface_dof(body)] = qdot
+            Immersa.update_structure!(points, state, body, ops, 0, 0.0)
+            @test points.u ≈ ops.weights .* qdot
+            # An internal DOF rate moves nothing.
+            state.ζ .= 0
+            state.ζ[1] = 7.0
+            Immersa.update_structure!(points, state, body, ops, 0, 0.0)
+            @test all(iszero, points.u)
+        end
+    end
+end
+
+function test_membrane_body_jacobian_timing()
+    body = _mb_body()
+    idof = Immersa.interface_dof(body)
+    (ops, points, state) = _mb_setup(body, 0.05)
+
+    # The Jacobian tracks the state it was last updated with.
+    @test ops.weights ≈ Immersa.deform_weights(body.membrane, 0.05; n=_MB_NB)
+
+    # (8a) `update_structure_operators!` refreshes it from the current state —
+    # this is called once per FSI coupling iteration, matching the original,
+    # whose loop rebuilt `deform_weights` from `χ[end]` on every pass.
+    state.χ[idof] = 0.2
+    Immersa.update_structure_operators!(ops, body, points, state, 0.01)
+    @test ops.weights ≈ Immersa.deform_weights(body.membrane, 0.2; n=_MB_NB)
+
+    # `update_structure!` refreshes it too, before using it for velocities, as
+    # the original did immediately prior to setting panel velocities.
+    state.χ[idof] = -0.1
+    Immersa.update_structure!(points, state, body, ops, 0, 0.0)
+    @test ops.weights ≈ Immersa.deform_weights(body.membrane, -0.1; n=_MB_NB)
+
+    # (8b) Within a coupling iteration the maps *consume* the cached Jacobian
+    # and never recompute it. That is what keeps the operator `B` applied by
+    # BiCGStab a fixed linear map across the solve. Stamping a sentinel proves
+    # consumption rather than recomputation.
+    sentinel = [SVector(0.0, Float64(j)) for j in 1:_MB_NB]
+    copyto!(ops.weights, sentinel)
+
+    let x = zeros(SVector{2,Float64}, _MB_NB), xs = zeros(_MB_NS)
+        xs[idof] = 2.0
+        Immersa.structure_to_fluid_displacement!(x, xs, body, ops)
+        @test x ≈ sentinel .* 2.0
+        @test ops.weights == sentinel
+    end
+
+    let fs = zeros(_MB_NS)
+        Immersa.fluid_to_structure_force!(fs, [SVector(0.0, 1.0) for _ in 1:_MB_NB], body, ops)
+        @test ops.weights == sentinel
+    end
+end
+
+function test_membrane_body_integration()
+    # The composed body must be constructible through the generic FSI path:
+    # FsiCoupler dispatches on AbstractStructuralBody, and initial_sol builds
+    # the coupler, points and operators with no membrane-specific code.
+    Random.seed!(1)
+
+    h = 0.05
+    nb = 7
+    mem = GaussianMembrane(t -> SVector(0.6t, 0.0); n_markers=nb, normal=SVector(0.0, 1.0))
+    str = SpringMassBody(; m=fill(0.1, 3), k=fill(100.0, 3))
+    body = SpringMassMembraneBody(; structure=str, membrane=mem)
+
+    let coupler = Immersa.FsiCoupler(CPU(), body)
+        @test coupler isa Immersa.FsiCoupler
+        @test coupler.ops isa Immersa.SpringMassMembraneOperators
+        @test length(coupler.state.χ) == 3
+    end
+
+    grid = Grid(; h, n=(32, 32), x0=(-0.4, -0.8), levels=2)
+    prob = IBProblem(grid, body, 100.0, UniformFlow(t -> SVector(1.0, 0.0)))
+    sol = CNAB(prob; dt=0.01)
+
+    @test sol.coupler isa Immersa.FsiCoupler
+    @test sol.coupler.ops isa Immersa.SpringMassMembraneOperators
+    @test length(sol.points.x) == nb
+    # Undeformed start: markers on the reference curve.
+    @test sol.points.x ≈ mem.xref atol = 1e-12
+
+    # Displace the membrane and let the fluid push back.
+    idof = Immersa.interface_dof(body)
+    sol.coupler.state.χ[idof] = 0.05
+
+    for _ in 1:2
+        step!(sol)
+    end
+
+    q = Immersa.interface_displacement(body, sol.coupler.state.χ)
+    @test sol.i == 2
+    @test all(isfinite, sol.coupler.state.χ)
+    @test all(isfinite, sol.coupler.state.ζ)
+    @test all(isfinite, reinterpret(Float64, sol.points.x))
+    @test all(isfinite, reinterpret(Float64, sol.points.u))
+    @test all(isfinite, reinterpret(Float64, sol.f))
+
+    # The membrane is loaded and responding: the fluid resists the imposed
+    # displacement, so q decreases but stays the same sign.
+    @test 0 < q < 0.05
+
+    # Markers remain on the deformed membrane described by the current q.
+    @test sol.points.x ≈ Immersa.membrane_marker_positions(mem, q; n=nb) atol = 1e-10
+    # The crest sits at the interface displacement.
+    @test sol.points.x[(nb+1)÷2][2] ≈ q atol = 1e-10
+    # A displaced membrane generates lift.
+    @test abs(surface_force_sum(sol)[2]) > 1e-3
+end
+
 end

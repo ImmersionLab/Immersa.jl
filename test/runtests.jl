@@ -43,6 +43,16 @@ arrays = [Array]
         @testset "position vs displacement" Tests.test_membrane_position_vs_displacement()
         @testset "interface dof" Tests.test_membrane_interface_dof()
     end
+    @testset "membrane body" verbose = true begin
+        @testset "composition" Tests.test_membrane_body_composition()
+        @testset "structure->fluid" Tests.test_membrane_body_structure_to_fluid()
+        @testset "panel lengths" Tests.test_membrane_body_panel_lengths()
+        @testset "force formula (shared ds)" Tests.test_membrane_body_force_formula()
+        @testset "fluid->structure (full)" Tests.test_membrane_body_fluid_to_structure()
+        @testset "update_structure!" Tests.test_membrane_body_update_structure()
+        @testset "jacobian timing" Tests.test_membrane_body_jacobian_timing()
+        @testset "FSI integration" Tests.test_membrane_body_integration()
+    end
     @testset "operators" begin
         @testset "$δ" for δ in (DeltaYang3S(), DeltaRoma())
             Tests.test_delta_func(δ)

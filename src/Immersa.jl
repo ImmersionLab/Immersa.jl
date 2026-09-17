@@ -57,6 +57,7 @@ export AbstractBody, AbstractPrescribedBody, StaticBody, MovingBody, GeometricNo
 export AbstractStructuralBody, AbstractStructuralOperators
 export SpringMassBody
 export GaussianMembrane
+export SpringMassMembraneBody
 export StructureBC
 
 # Immersed boundary problem setup and solvers
@@ -112,6 +113,9 @@ include("body_domain/body_ops/spring_mass_bodies.jl")
 # Gaussian membrane kinematics: interface displacement -> marker motion.
 # Pure geometry, composed with a structural model rather than owned by one.
 include("body_domain/body_ops/membrane_kinematics.jl")
+
+# Composed spring-mass + Gaussian-membrane structural body (the FSI-ready model).
+include("body_domain/body_ops/membrane_bodies.jl")
 
 # Fluid-domain operators: kinematic (rot/curl/nonlinear), spectral Laplacian, and
 # multidomain multigrid Poisson solver.
