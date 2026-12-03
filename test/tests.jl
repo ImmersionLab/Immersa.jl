@@ -1734,6 +1734,12 @@ unseeded random shadow residual, so results move by ~5e-5 relative between RNG
 seeds (measured). The RNG is therefore seeded here, and the regression tolerance
 is set well outside that spread so the test pins the formulation rather than the
 arithmetic.
+
+The regression values were re-pinned after the `Q_matrix` sign fix: the earlier
+ones were recorded against the incorrect consistent-load moments and so encoded
+that bug. Sanity check on the corrected operator — for a uniform load `fy1 =
+fy2 = q` the element load vector is `[qL/2, qL²/12, qL/2, -qL²/12]`, the textbook
+Hermite result, because `26/70 + 9/70 = 1/2` and `11/210 + 13/420 = 1/12`.
 """
 function test_structural_step()
     Random.seed!(1)
@@ -1773,10 +1779,10 @@ function test_structural_step()
 
     # Regression quantities (see docstring for the tolerance rationale).
     f = surface_force_sum(sol)
-    @test 2 * f[1] ≈ 14.4974596446 rtol = 1e-3
-    @test 2 * f[2] ≈ 0.635944776829 rtol = 1e-3
-    @test norm(χ) ≈ 0.0657347535909 rtol = 1e-3
-    @test sol.points.x[end][2] ≈ 0.0206421299518 rtol = 1e-3
+    @test 2 * f[1] ≈ 14.4352928950 rtol = 1e-3
+    @test 2 * f[2] ≈ 3.30239427382 rtol = 1e-3
+    @test norm(χ) ≈ 0.209903921288 rtol = 1e-3
+    @test sol.points.x[end][2] ≈ 0.0195493411264 rtol = 1e-3
 end
 
 
