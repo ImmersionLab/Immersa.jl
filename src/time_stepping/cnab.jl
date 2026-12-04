@@ -318,9 +318,9 @@ function _coupling_step!(sol::CNAB{N,T}, coupler::FsiCoupler, fs, χs, ψ_b_work
 
     i_deform = deforming_point_range(body)
     i_prescribed = prescribed_point_range(body)
-    update_body_points!(view(sol.points, i_prescribed), body.prescribed, sol.i, sol.t)
+    update_body_points!(view(sol.points, i_prescribed), prescribed_body(body), sol.i, sol.t)
 
-    update_reg!(sol, body.prescribed, i_prescribed)
+    update_reg!(sol, prescribed_body(body), i_prescribed)
 
     it = 0
     χ_k .= χ

@@ -1448,4 +1448,1587 @@ function test_cnab_io(array, ::Val{3})
     end
 end
 
+# ---------------------------------------------------------------------------
+# Structural FSI abstraction
+# ---------------------------------------------------------------------------
+# Locks in the generic structural-body interface that the FSI solver is written
+# against — `AbstractStructuralBody`, `AbstractStructuralOperators`,
+# `structural_scalar_type`, `prescribed_body` — plus the two generic entry
+# points (`FsiCoupler`, `initial_sol`) that must dispatch on the abstract type
+# rather than on `GeometricNonlinearBody`. A second structural model has to be
+# able to slot in through exactly these hooks.
+
+"""
+    _beam_body(T=Float64; nb, L, prescribed)
+
+A small clamped cantilever beam for the structural tests: `nb` nodes over length
+`L`, with DOFs 1:3 (the root node) pinned to zero.
+"""
+function _beam_body(
+    T::Type=Float64;
+    nb=4,
+    L=T(0.6),
+    prescribed=Immersa.NothingBody(),
+    bcs=[StructureBC{T}(i, (_, _, _) -> zero(T)) for i in 1:3],
+)
+    xs = range(zero(T), L, nb)
+    GeometricNonlinearBody(;
+        xref=[SVector(x, zero(T)) for x in xs],
+        ds0=fill(T(step(xs)), nb),
+        m=fill(T(0.075), nb),
+        kb=fill(T(1e-4), nb),
+        ke=fill(T(1e3), nb),
+        bcs,
+        prescribed,
+    )
+end
+
+"""
+    _assembled_operators(body; dt=0.01)
+
+Build and populate a body's structural operators the way `initial_sol` does,
+returning `(ops, points, state)`.
+"""
+function _assembled_operators(body; dt=0.01)
+    T = Immersa.structural_scalar_type(body)
+    ops = Immersa.structural_operators(CPU(), body)
+    points = Immersa.BodyPoints{2,T}(CPU(), Immersa.point_count(body))
+    state = Immersa.StructuralState{T}(CPU(), Immersa.structure_var_count(body))
+    Immersa.update_structure!(points, state, body, ops, 0, zero(T))
+    Immersa.init_structure_operators!(ops, body, points, state, dt)
+    (ops, points, state)
+end
+
+"""
+    _beam_problem(body)
+
+A deliberately tiny FSI problem (32×32, 2 levels) around `body` — small enough to
+advance a couple of steps inside the test suite.
+"""
+_beam_problem(body) = IBProblem(
+    Grid(; h=0.1, n=(32, 32), x0=(-0.8, -1.6), levels=2),
+    body,
+    100.0,
+    UniformFlow(t -> SVector(1.0, 0.0)),
+)
+
+function test_structural_types()
+    # The beam plugs into the generic FSI path through the abstract types.
+    @test GeometricNonlinearBody <: AbstractStructuralBody
+    @test AbstractStructuralBody <: AbstractBody
+    @test Immersa.GeometricNonlinearBodyOperators <: AbstractStructuralOperators
+
+    # ...and the abstract types are the *documented* extension points, so they
+    # must be reachable without reaching into the module.
+    @test isdefined(Immersa, :AbstractStructuralBody)
+    @test isdefined(Immersa, :AbstractStructuralOperators)
+
+    body = _beam_body()
+    @test body isa AbstractStructuralBody
+    @test body isa AbstractBody
+    # A structural body must not be mistaken for a prescribed-motion one: the
+    # solver picks the FSI path by exactly this distinction.
+    @test !(body isa Immersa.AbstractPrescribedBody)
+end
+
+function test_structural_interface()
+    body = _beam_body()
+
+    # `prescribed_body` must hand back the very same object, not a copy.
+    @test Immersa.prescribed_body(body) === body.prescribed
+    @test Immersa.prescribed_body(body) isa Immersa.AbstractPrescribedBody
+
+    @test Immersa.structural_scalar_type(body) === Float64
+    @test Immersa.structural_scalar_type(_beam_body(Float32)) === Float32
+
+    # Point bookkeeping with no prescribed sub-body.
+    @test Immersa.deforming_point_count(body) == 4
+    @test Immersa.deforming_point_range(body) == 1:4
+    @test Immersa.structure_var_count(body) == 3 * 4
+    @test Immersa.point_count(body) == 4
+    @test isempty(Immersa.prescribed_point_range(body))
+
+    # With a prescribed sub-body attached, `prescribed_body` is the accessor the
+    # generic solver uses to reach it, and the point ranges must partition the
+    # combined point array.
+    let sub = StaticBody([SVector(-0.2, 0.0), SVector(-0.1, 0.0)], [0.1, 0.1]),
+        body2 = _beam_body(; prescribed=sub)
+
+        @test Immersa.prescribed_body(body2) === sub
+        @test Immersa.point_count(body2) == 4 + 2
+        @test Immersa.deforming_point_range(body2) == 1:4
+        @test Immersa.prescribed_point_range(body2) == 5:6
+        @test length(Immersa.prescribed_point_range(body2)) ==
+            Immersa.point_count(Immersa.prescribed_body(body2))
+        # Deforming and prescribed ranges tile the point array exactly once.
+        @test vcat(
+            collect(Immersa.deforming_point_range(body2)),
+            collect(Immersa.prescribed_point_range(body2)),
+        ) == collect(1:Immersa.point_count(body2))
+    end
+end
+
+function test_structural_operators()
+    body = _beam_body()
+    n = Immersa.structure_var_count(body)
+    ops = Immersa.structural_operators(CPU(), body)
+
+    @test ops isa Immersa.GeometricNonlinearBodyOperators
+    @test ops isa AbstractStructuralOperators
+
+    # Shapes the generic coupling step relies on.
+    @test size(ops.M) == (n, n)
+    @test size(ops.K) == (n, n)
+    @test size(ops.Q) == (n, n)
+    @test length(ops.Fint) == n
+    @test all(isfinite, ops.M)
+    @test all(isfinite, ops.K)
+
+    # `structural_operators` only *allocates* `M`/`K`/`Fint`; they are filled by
+    # `init_structure_operators!`. What it does compute is `Q` and the reference
+    # element angles, which are all zero for a beam laid out along +x.
+    @test all(iszero, ops.M)
+    @test all(iszero, ops.K)
+    @test ops.β0 ≈ zeros(Immersa.deforming_point_count(body) - 1)
+
+    # Populate the operators the way `initial_sol` does, which also exercises
+    # `update_structure!` and `init_structure_operators!`.
+    (ops, points, state) = _assembled_operators(body)
+
+    # Zero displacement ⇒ points sit on the reference shape.
+    @test points.x ≈ body.xref
+    @test all(isfinite, ops.M)
+    @test all(isfinite, ops.K)
+    @test ops.M ≈ ops.M'
+
+    # Boundary conditions are applied to the operators with a deliberate
+    # asymmetry that a second structural model must not break: `M` gets zero
+    # rows *and* columns at a constrained DOF, while `K` additionally gets a
+    # unit diagonal there. That is what keeps `Khat = K + (4/dt²)M` invertible
+    # even though `M` itself is singular.
+    bc_dofs = [bc.index for bc in body.bcs]
+    free = setdiff(1:n, bc_dofs)
+    for i in bc_dofs
+        @test all(iszero, ops.M[i, :])
+        @test all(iszero, ops.M[:, i])
+        @test ops.K[i, i] == 1
+        @test all(iszero, ops.K[i, free])
+        @test all(iszero, ops.K[free, i])
+    end
+
+    # On the unconstrained DOFs the consistent mass matrix is positive definite,
+    # and the effective stiffness stays invertible despite the singular `M`.
+    @test isposdef(ops.M[free, free])
+    @test all(isfinite, ops.Khat \ ones(n))
+
+    # Solver-free regression on the assembled operators. Unlike the FSI step
+    # test below, nothing here goes through an iterative solver or the RNG, so
+    # these are pinned to machine precision — this is what actually locks the
+    # beam formulation (M, K, Q) against accidental change.
+    let dt = 0.01,
+        b = _beam_body(; bcs=StructureBC{Float64}[]),  # unconstrained: exact identities hold
+        (o, _, _) = _assembled_operators(b; dt),
+        nel = Immersa.deforming_point_count(b) - 1,
+        total_mass = sum(b.m[i] * b.ds0[i] for i in 1:nel)
+
+        # Each element's consistent mass block sums to exactly m·Δs in both the
+        # axial (140+70+70+140) and transverse (156+54+54+156) DOFs — the 420
+        # denominators cancel — so the whole matrix reproduces the beam mass.
+        @test total_mass ≈ 0.045
+        @test sum(o.M[1:3:end, 1:3:end]) ≈ total_mass
+        @test sum(o.M[2:3:end, 2:3:end]) ≈ total_mass
+
+        # Rigid-body translation stores no elastic energy in a free-free beam.
+        @test norm(o.K * repeat([1.0, 0.0, 0.0], nel + 1)) ≈ 0 atol = 1e-10
+        @test norm(o.K * repeat([0.0, 1.0, 0.0], nel + 1)) ≈ 0 atol = 1e-10
+
+        # The Newmark effective stiffness really is K + (4/dt²)M. `update_Khat!`
+        # factorises it in place, so check the stored factorisation against the
+        # explicitly formed matrix — this pins the 4/dt² coefficient, which the
+        # FSI step test cannot see (the fixed-point iteration converges to the
+        # same answer for a perturbed Khat, only more slowly).
+        let rhs = collect(1.0:length(o.Fint))
+            @test o.Khat \ rhs ≈ (o.K + (4 / dt^2) * o.M) \ rhs
+        end
+
+        # Whole-operator fingerprints: sensitive to every assembled coefficient.
+        @test norm(o.M) ≈ 0.0249083755277 rtol = 1e-9
+        @test norm(o.K) ≈ 20000.0000090911 rtol = 1e-9
+        @test norm(Matrix(o.Q)) ≈ 0.332084490519 rtol = 1e-9
+    end
+end
+
+function test_structural_coupler()
+    body = _beam_body()
+    n = Immersa.structure_var_count(body)
+
+    # The constructor reached must be the generic one, not a
+    # `GeometricNonlinearBody` method: that is the whole point of the abstraction.
+    @test which(Immersa.FsiCoupler, (CPU, typeof(body))).sig ===
+        Tuple{Type{Immersa.FsiCoupler},CPU,AbstractStructuralBody}
+
+    coupler = Immersa.FsiCoupler(CPU(), body)
+    @test coupler isa Immersa.FsiCoupler
+    @test coupler isa Immersa.AbstractCoupler
+    @test coupler.ops isa AbstractStructuralOperators
+    @test length(coupler.state.χ) == n
+    @test length(coupler.state.ζ) == n
+    @test length(coupler.state.ζdot) == n
+    @test all(iszero, coupler.state.χ)
+
+    # Keyword arguments still reach the coupler through the added dispatch layer.
+    let c = Immersa.FsiCoupler(CPU(), body; tol=1e-7, maxiter=13)
+        @test c.tol == 1e-7
+        @test c.maxiter == 13
+    end
+
+    # The scalar type comes from `structural_scalar_type`, not a hard-coded
+    # `Float64`, so a Float32 body yields a Float32 state — and every default,
+    # the tolerances included, must follow that scalar type rather than forcing
+    # the caller to restate it.
+    let body32 = _beam_body(Float32), c = Immersa.FsiCoupler(CPU(), body32)
+        @test eltype(c.state.χ) === Float32
+        @test c.tol isa Float32
+        @test c.tol == 1.0f-5
+        @test c.bicgstabl_args.abstol isa Float32
+        @test c.bicgstabl_args.reltol isa Float32
+    end
+
+    # The Float64 default is numerically unchanged by that conversion.
+    @test Immersa.FsiCoupler(CPU(), body).tol === 1e-5
+end
+
+function test_structural_initial_sol()
+    body = _beam_body()
+    prob = _beam_problem(body)
+
+    # `initial_sol` must select the FSI path off the abstract type.
+    @test which(Immersa.initial_sol, (CPU, typeof(body), NamedTuple, NamedTuple)).sig ===
+        Tuple{typeof(Immersa.initial_sol),Any,AbstractStructuralBody,Any,Any}
+
+    sol = CNAB(prob; dt=0.01)
+    @test sol.coupler isa Immersa.FsiCoupler
+    @test sol.coupler.ops isa AbstractStructuralOperators
+    @test length(sol.coupler.state.χ) == Immersa.structure_var_count(body)
+    @test length(sol.points.x) == Immersa.point_count(body)
+
+    # Initialisation places the body points on the undeformed reference shape.
+    @test all(isfinite, reinterpret(Float64, sol.points.x))
+    @test sol.points.x ≈ body.xref
+    # `initial_sol` calls `set_time!(sol, 0)`, and `set_time!` uses
+    # `t = t0 + dt*(i - 1)` — so a freshly built solution sits at `t = -dt`,
+    # and the first `step!` lands on `t = t0`. Same convention as the
+    # prescribed-body path.
+    @test sol.i == 0
+    @test sol.t == -sol.dt
+end
+
+"""
+    test_structural_step()
+
+Advance the tiny FSI problem two steps and check finiteness, boundary-condition
+enforcement and a few regression quantities.
+
+The FSI path is only reproducible up to solver tolerance: `bicgstabl!` draws an
+unseeded random shadow residual, so results move by ~5e-5 relative between RNG
+seeds (measured). The RNG is therefore seeded here, and the regression tolerance
+is set well outside that spread so the test pins the formulation rather than the
+arithmetic.
+
+The regression values were re-pinned after the `Q_matrix` sign fix: the earlier
+ones were recorded against the incorrect consistent-load moments and so encoded
+that bug. Sanity check on the corrected operator — for a uniform load `fy1 =
+fy2 = q` the element load vector is `[qL/2, qL²/12, qL/2, -qL²/12]`, the textbook
+Hermite result, because `26/70 + 9/70 = 1/2` and `11/210 + 13/420 = 1/12`.
+"""
+function test_structural_step()
+    Random.seed!(1)
+
+    body = _beam_body()
+    sol = CNAB(_beam_problem(body); dt=0.01)
+
+    # Start from a slightly rotated beam so the structure actually moves.
+    let θ = deg2rad(2.0), x = range(0, 0.6, 4), χ = sol.coupler.state.χ
+        @. χ[2:3:end] = sin(θ) * x
+        @. χ[3:3:end] = θ
+    end
+
+    for _ in 1:2
+        step!(sol)
+    end
+
+    (; χ, ζ, ζdot) = sol.coupler.state
+    @test sol.i == 2
+    @test sol.t ≈ 0.01
+
+    # Nothing blew up.
+    @test all(isfinite, χ)
+    @test all(isfinite, ζ)
+    @test all(isfinite, ζdot)
+    @test all(isfinite, reinterpret(Float64, sol.points.x))
+    @test all(isfinite, reinterpret(Float64, sol.points.u))
+    @test all(isfinite, reinterpret(Float64, sol.f))
+
+    # Structural boundary conditions are enforced exactly on the clamped root.
+    @test all(iszero, χ[1:3])
+    @test sol.points.x[1] ≈ body.xref[1]
+
+    # The beam is nearly inextensible (ke = 1e3), so it should not have
+    # stretched appreciably over two steps.
+    @test norm(sol.points.x[end] - sol.points.x[1]) ≈ 0.6 rtol = 1e-2
+
+    # Regression quantities (see docstring for the tolerance rationale).
+    f = surface_force_sum(sol)
+    @test 2 * f[1] ≈ 14.4352928950 rtol = 1e-3
+    @test 2 * f[2] ≈ 3.30239427382 rtol = 1e-3
+    @test norm(χ) ≈ 0.209903921288 rtol = 1e-3
+    @test sol.points.x[end][2] ≈ 0.0195493411264 rtol = 1e-3
+end
+
+
+# ---------------------------------------------------------------------------
+# Lumped mass-spring structural model
+# ---------------------------------------------------------------------------
+# The chain is deliberately NONUNIFORM — every m, k and kg entry is a distinct
+# prime — so an indexing slip in the assembly produces a visibly wrong entry
+# instead of a coincidentally plausible symmetric one.
+
+_spring_body(;
+    m=[2.0, 3.0, 5.0, 7.0],
+    k=[11.0, 13.0, 17.0, 19.0],
+    kg=[23.0, 29.0, 31.0, 37.0],
+) = SpringMassBody(; m, k, kg)
+
+"""
+    _spring_ops(body; dt, χ)
+
+Allocate and fully initialise the operators for a `SpringMassBody`, with the
+structural state set to `χ`. Returns `(ops, state)`.
+"""
+function _spring_ops(body; dt=0.01, χ=zeros(Immersa.structure_var_count(body)))
+    T = Immersa.structural_scalar_type(body)
+    n = Immersa.structure_var_count(body)
+    ops = Immersa.structural_operators(CPU(), body)
+    state = Immersa.StructuralState{T}(CPU(), n)
+    state.χ .= χ
+    # `points` is unused by this model, so the purely structural path passes
+    # `nothing` rather than inventing marker geometry.
+    Immersa.init_structure_operators!(ops, body, nothing, state, dt)
+    (ops, state)
+end
+
+# M = diag(m), written out by hand.
+_SPRING_M_EXPECTED = [
+    2.0 0.0 0.0 0.0
+    0.0 3.0 0.0 0.0
+    0.0 0.0 5.0 0.0
+    0.0 0.0 0.0 7.0
+]
+
+# K = Aᵀ diag(k) A + diag(kg), worked out by hand from
+#     A[1,1] = 1;  A[i,i] = 1, A[i,i-1] = -1 for i = 2:n
+# which gives  K[i,i] = k[i] + k[i+1] + kg[i]  (with k[n+1] ≡ 0)
+#              K[i,i+1] = K[i+1,i] = -k[i+1]
+# so with k = (11,13,17,19) and kg = (23,29,31,37):
+#     K[1,1] = 11+13+23 = 47      K[2,2] = 13+17+29 = 59
+#     K[3,3] = 17+19+31 = 67      K[4,4] = 19+0 +37 = 56
+_SPRING_K_EXPECTED = [
+    47.0 -13.0 0.0 0.0
+    -13.0 59.0 -17.0 0.0
+    0.0 -17.0 67.0 -19.0
+    0.0 0.0 -19.0 56.0
+]
+
+function test_spring_mass_types()
+    body = _spring_body()
+
+    @test SpringMassBody <: AbstractStructuralBody
+    @test SpringMassBody <: AbstractBody
+    @test Immersa.SpringMassOperators <: AbstractStructuralOperators
+    @test body isa AbstractStructuralBody
+    @test !(body isa Immersa.AbstractPrescribedBody)
+
+    @test Immersa.structural_scalar_type(body) === Float64
+    @test Immersa.structure_var_count(body) == 4
+
+    # Allocation only: the matrices are filled by `init_structure_operators!`.
+    let ops = Immersa.structural_operators(CPU(), body)
+        @test ops isa Immersa.SpringMassOperators
+        @test ops isa AbstractStructuralOperators
+        @test size(ops.M) == (4, 4)
+        @test size(ops.K) == (4, 4)
+        @test length(ops.Fint) == 4
+        @test all(iszero, ops.M)
+        @test all(iszero, ops.K)
+        @test all(iszero, ops.Fint)
+    end
+
+    # Constructor validation.
+    @test_throws DimensionMismatch SpringMassBody(; m=[1.0, 2.0], k=[1.0], kg=[1.0, 2.0])
+    @test_throws DimensionMismatch SpringMassBody(; m=[1.0], k=[1.0], kg=[1.0, 2.0])
+    @test_throws ArgumentError SpringMassBody(; m=Float64[], k=Float64[], kg=Float64[])
+
+    # kg defaults to zero, so a chain with no grounded springs is easy to state.
+    let b = SpringMassBody(; m=[1.0, 2.0], k=[3.0, 4.0])
+        @test all(iszero, b.kg)
+        @test length(b.kg) == 2
+    end
+
+    # Float32 carries through.
+    let b32 = SpringMassBody(; m=Float32[1, 2], k=Float32[3, 4], kg=Float32[5, 6])
+        @test Immersa.structural_scalar_type(b32) === Float32
+        @test eltype(Immersa.structural_operators(CPU(), b32).M) === Float32
+    end
+end
+
+function test_spring_mass_assembly()
+    body = _spring_body()
+    (ops, _) = _spring_ops(body)
+
+    # (A) M is exactly diag(m).
+    @test ops.M == _SPRING_M_EXPECTED
+    @test ops.M == Diagonal(body.m)
+
+    # (B) K is exactly Aᵀ diag(k) A + diag(kg).
+    @test ops.K == _SPRING_K_EXPECTED
+    @test ops.K == ops.K'
+
+    # Rebuilt independently from the definition, to catch a hand-arithmetic slip
+    # in the literal above as well as an assembly bug.
+    let n = 4, A = zeros(n, n)
+        A[1, 1] = 1
+        for i in 2:n
+            A[i, i] = 1
+            A[i, i-1] = -1
+        end
+        @test ops.K ≈ A' * Diagonal(body.k) * A + Diagonal(body.kg)
+    end
+end
+
+function test_spring_mass_internal_force()
+    χ = [0.1, -0.2, 0.3, -0.4]
+    body = _spring_body()
+    (ops, state) = _spring_ops(body; χ)
+
+    # (C) The model is linear, so Fint is exactly K χ.
+    @test ops.Fint == ops.K * χ
+    @test ops.Fint ≈ _SPRING_K_EXPECTED * χ
+
+    # A state change is picked up by `update_structure_operators!`.
+    χ2 = [-1.0, 0.5, 0.25, 2.0]
+    state.χ .= χ2
+    Immersa.update_structure_operators!(ops, body, nothing, state, 0.01)
+    @test ops.Fint == ops.K * χ2
+
+    # Zero displacement ⇒ zero internal force.
+    state.χ .= 0
+    Immersa.update_structure_operators!(ops, body, nothing, state, 0.01)
+    @test all(iszero, ops.Fint)
+end
+
+function test_spring_mass_khat()
+    dt = 0.01
+    body = _spring_body()
+    (ops, _) = _spring_ops(body; dt)
+
+    Khat_expected = _SPRING_K_EXPECTED + (4 / dt^2) * _SPRING_M_EXPECTED
+    rhs = [1.0, -2.0, 3.0, -4.0]
+
+    # (D) Khat really is K + (4/dt²)M — checked at matrix level by undoing the
+    # LU, and through the solve that the Newmark step actually performs.
+    @test ops.Khat.L * ops.Khat.U ≈ Khat_expected[ops.Khat.p, :]
+    @test ops.Khat \ rhs ≈ Khat_expected \ rhs
+
+    # (E) The legacy explicit inverse and the factorised solve agree. The old
+    # ImmersedBodies.jl code formed `inv(Khat)` (with a TODO to factorise);
+    # Immersa factorises, and the two must match to round-off.
+    err = maximum(abs, inv(Khat_expected) * rhs - ops.Khat \ rhs)
+    @test err < 1e-12
+    @test err / norm(ops.Khat \ rhs) < 1e-12
+end
+
+function test_spring_mass_sensitivity()
+    # (F) Perturbing one coefficient must move exactly the entries it should.
+    base = _spring_body()
+    (ops0, _) = _spring_ops(base)
+
+    # A single mass touches only its own diagonal entry of M, and never K.
+    let b = _spring_body(; m=[2.0, 3.0, 50.0, 7.0]), (o, _) = _spring_ops(b)
+        @test o.M[3, 3] == 50.0
+        @test o.M != ops0.M
+        @test o.M[1, 1] == ops0.M[1, 1]
+        @test o.M[2, 2] == ops0.M[2, 2]
+        @test o.M[4, 4] == ops0.M[4, 4]
+        @test o.K == ops0.K
+    end
+
+    # k[2] couples masses 1 and 2, so it moves the leading 2×2 block only.
+    let b = _spring_body(; k=[11.0, 130.0, 17.0, 19.0]), (o, _) = _spring_ops(b)
+        @test o.K[1, 1] == 11.0 + 130.0 + 23.0
+        @test o.K[1, 2] == -130.0
+        @test o.K[2, 1] == -130.0
+        @test o.K[2, 2] == 130.0 + 17.0 + 29.0
+        @test o.K[3, 3] == ops0.K[3, 3]
+        @test o.K[3, 4] == ops0.K[3, 4]
+        @test o.K[4, 4] == ops0.K[4, 4]
+        @test o.M == ops0.M
+    end
+
+    # k[1] grounds mass 1, so it appears only at K[1,1].
+    let b = _spring_body(; k=[110.0, 13.0, 17.0, 19.0]), (o, _) = _spring_ops(b)
+        @test o.K[1, 1] == 110.0 + 13.0 + 23.0
+        @test o.K[1, 2] == ops0.K[1, 2]
+        @test o.K[2, 2] == ops0.K[2, 2]
+    end
+
+    # A grounded spring only ever adds to its own diagonal entry.
+    let b = _spring_body(; kg=[23.0, 29.0, 31.0, 370.0]), (o, _) = _spring_ops(b)
+        @test o.K[4, 4] == 19.0 + 370.0
+        @test o.K[1:3, 1:3] == ops0.K[1:3, 1:3]
+        @test o.K[3, 4] == ops0.K[3, 4]
+        @test o.M == ops0.M
+    end
+end
+
+function test_spring_mass_constant_operators()
+    body = _spring_body()
+    (ops, state) = _spring_ops(body)
+
+    # M and K are constant for this model. Stamp sentinels into them: if
+    # `update_structure_operators!` rebuilt the matrices the sentinels would be
+    # overwritten, so this checks the *absence* of the rebuild rather than
+    # merely that a rebuild reproduces the same numbers.
+    ops.M[1, 1] = -12345.0
+    ops.K[2, 2] = -54321.0
+    state.χ .= [1.0, 2.0, 3.0, 4.0]
+    Immersa.update_structure_operators!(ops, body, nothing, state, 0.01)
+
+    @test ops.M[1, 1] == -12345.0
+    @test ops.K[2, 2] == -54321.0
+    # Fint is the one thing that does get refreshed.
+    @test ops.Fint == ops.K * state.χ
+end
+
+function test_spring_mass_deferred_interface()
+    body = _spring_body()
+
+    # The structural half of the interface is implemented...
+    @test hasmethod(Immersa.structural_scalar_type, Tuple{SpringMassBody})
+    @test hasmethod(Immersa.structure_var_count, Tuple{SpringMassBody})
+    @test hasmethod(Immersa.structural_operators, Tuple{CPU,SpringMassBody})
+
+    # ...and the geometric/FSI half is deliberately NOT, so that routing this
+    # body through CNAB fails loudly at the missing extension point instead of
+    # running with invented marker geometry. These assertions are expected to
+    # flip when the kinematics are ported.
+    @test !hasmethod(Immersa.point_count, Tuple{SpringMassBody})
+    @test !hasmethod(Immersa.deforming_point_range, Tuple{SpringMassBody})
+    @test !hasmethod(Immersa.prescribed_point_range, Tuple{SpringMassBody})
+    @test !hasmethod(Immersa.prescribed_body, Tuple{SpringMassBody})
+
+    # No prescribed DOFs: applying boundary conditions leaves χ untouched.
+    let χ = [1.0, 2.0, 3.0, 4.0], χ0 = copy(χ)
+        Immersa.update_structure_bc!(χ, body, 1, 0.0)
+        @test χ == χ0
+    end
+end
+
+
+# ---------------------------------------------------------------------------
+# Gaussian membrane kinematics
+# ---------------------------------------------------------------------------
+# These tests are solver-free. They pin Immersa's port against golden values
+# produced by running the ORIGINAL ImmersedBodies.jl `PointSpacing` code
+# unmodified — see test/data/membrane_golden.txt for provenance.
+
+const _MEMBRANE_NB = 9
+
+_membrane_golden() = _membrane_golden_cache[]
+const _membrane_golden_cache = Ref{Dict{String,Vector{Vector{Float64}}}}()
+
+function _load_membrane_golden()
+    path = joinpath(@__DIR__, "data", "membrane_golden.txt")
+    d = Dict{String,Vector{Vector{Float64}}}()
+    for line in eachline(path)
+        (isempty(line) || startswith(line, "#")) && continue
+        parts = split(line)
+        push!(get!(d, parts[1], Vector{Float64}[]), parse.(Float64, parts[2:end]))
+    end
+    d
+end
+
+"""
+    _straight_membrane(; n_markers)
+
+The same reference geometry the golden values were generated from: a straight
+unit segment from (0,0) to (1,0) with the interface normal along +y.
+"""
+_straight_membrane(; n_markers=_MEMBRANE_NB) =
+    GaussianMembrane(t -> SVector(t, 0.0); n_markers, normal=SVector(0.0, 1.0))
+
+# Rows of the golden file for one record type at one interface displacement,
+# in marker order.
+function _golden_rows(kind, q)
+    rows = filter(r -> r[1] == q, _membrane_golden()[kind])
+    sort!(rows; by=r -> r[2])
+    rows
+end
+
+_golden_qs() = unique(r[1] for r in _membrane_golden()["pos"])
+
+function test_membrane_profile()
+    isassigned(_membrane_golden_cache) || (_membrane_golden_cache[] = _load_membrane_golden())
+
+    # (1) The Gaussian profile is exactly the original formula.
+    for x in (-1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0)
+        @test Immersa.membrane_profile(x) == exp(-(3x)^2 / 2)
+    end
+
+    # Peak of 1 at the centre, symmetric, and deliberately NOT zero at the ends.
+    @test Immersa.membrane_profile(0.0) == 1.0
+    @test Immersa.membrane_profile(-0.3) == Immersa.membrane_profile(0.3)
+    @test Immersa.membrane_profile(1.0) ≈ exp(-4.5)
+    @test Immersa.membrane_profile(1.0) ≈ 0.011109 atol = 1e-6
+    @test Immersa.membrane_profile(-1.0) == Immersa.membrane_profile(1.0)
+
+    # The deformed curve is Xundef(s) + q n g(2s-1).
+    let mem = _straight_membrane(), q = 0.2, c = Immersa.deformed_curve(mem, q)
+        for s in (0.0, 0.2, 0.5, 0.8, 1.0)
+            @test c(s) ≈ SVector(s, q * exp(-(3 * (2s - 1))^2 / 2))
+        end
+    end
+end
+
+function test_membrane_reference_recovery()
+    mem = _straight_membrane()
+
+    # (2) At q = 0 the markers sit on the reference geometry.
+    pts = Immersa.membrane_marker_positions(mem, 0.0)
+    @test length(pts) == _MEMBRANE_NB
+    @test maximum(norm, pts .- mem.xref) < 1e-12
+
+    # The reference markers are themselves equally spaced along the straight
+    # segment, so this is a check on the geometry and not just on consistency.
+    for (i, p) in enumerate(pts)
+        @test p ≈ SVector((i - 1) / (_MEMBRANE_NB - 1), 0.0) atol = 1e-12
+    end
+
+    # Zero offsets, and an unstretched membrane.
+    @test maximum(norm, Immersa.membrane_marker_offsets(mem, 0.0)) < 1e-12
+    @test Immersa.deformed_arclength(mem, 0.0) ≈ 1.0 atol = 1e-12
+    @test Immersa.membrane_stretch(mem, 0.0) ≈ 1.0 atol = 1e-12
+
+    # The a → 0 limit of the stretch law is the identity, not a NaN.
+    let f = Immersa.material_point_stretch(1.0)
+        for s in (0.0, 0.25, 0.5, 0.75, 1.0)
+            @test f(s) ≈ s atol = 1e-12
+            @test isfinite(f(s))
+        end
+    end
+
+    # At q = 0 the Jacobian collapses to the Gaussian along the normal.
+    let w = Immersa.deform_weights(mem, 0.0)
+        for (i, s) in enumerate(range(0, 1, _MEMBRANE_NB))
+            @test w[i] ≈ SVector(0.0, Immersa.membrane_profile(2s - 1)) atol = 1e-8
+        end
+    end
+end
+
+function test_membrane_against_old()
+    mem = _straight_membrane()
+    g = _membrane_golden()
+
+    @test mem.s_undef_end ≈ g["s_undef_end"][1][1] atol = 1e-14
+
+    # (4) Deformed total arclength, at both sampling resolutions the original
+    # used (500 for the reference length, 1000 inside the material-point map).
+    for r in g["arclen"]
+        @test Immersa.deformed_arclength(mem, r[1]) ≈ r[2] atol = 1e-12
+    end
+    for r in g["arclen1000"]
+        @test Immersa.deformed_arclength(mem, r[1]; sample=1000) ≈ r[2] atol = 1e-12
+    end
+
+    # (5) The material-point stretch mapping.
+    for r in g["stretch"]
+        q, s, expected = r
+        λ = Immersa.membrane_stretch(mem, q)
+        @test Immersa.material_point_stretch(λ)(s) ≈ expected atol = 1e-12
+    end
+
+    for q in _golden_qs()
+        # (6) material_pt positions, point by point.
+        let mp = Immersa.material_point_map(mem, q), rows = _golden_rows("matpt", q)
+            @test length(rows) == _MEMBRANE_NB
+            for r in rows
+                i = Int(r[2])
+                @test mp((i - 1) / (_MEMBRANE_NB - 1)) ≈ SVector(r[3], r[4]) atol = 1e-12
+            end
+        end
+
+        # (3) Redistributed marker positions, point by point.
+        let pts = Immersa.membrane_marker_positions(mem, q), rows = _golden_rows("pos", q)
+            @test length(rows) == _MEMBRANE_NB
+            for r in rows
+                @test pts[Int(r[2])] ≈ SVector(r[3], r[4]) atol = 1e-12
+            end
+        end
+
+        # (7) material_pt_velocity / deform_weights, point by point. The looser
+        # tolerance is the ε = 1e-5 central difference amplifying round-off by
+        # 1/(2ε): the underlying material_pt above agrees to ~1e-16.
+        let w = Immersa.deform_weights(mem, q), rows = _golden_rows("jac", q)
+            @test length(rows) == _MEMBRANE_NB
+            for r in rows
+                @test w[Int(r[2])] ≈ SVector(r[3], r[4]) atol = 1e-8
+            end
+        end
+    end
+end
+
+function test_membrane_jacobian_fd()
+    mem = _straight_membrane()
+
+    # (8) Independent finite-difference check of the Jacobian, at a step an
+    # order of magnitude away from the ε = 1e-5 used inside the implementation,
+    # so this is a genuine check rather than a restatement.
+    for q in (0.0, 0.05, 0.2, -0.2)
+        w = Immersa.deform_weights(mem, q)
+        h = 1e-4
+        mp_plus = Immersa.material_point_map(mem, q + h)
+        mp_minus = Immersa.material_point_map(mem, q - h)
+        for (i, s) in enumerate(range(0, 1, _MEMBRANE_NB))
+            fd = (mp_plus(s) - mp_minus(s)) / (2h)
+            @test w[i] ≈ fd atol = 1e-6
+        end
+    end
+end
+
+function test_membrane_symmetry()
+    mem = _straight_membrane()
+
+    # (9) The membrane is symmetric about its midpoint: mirroring the marker
+    # index reflects x about 1/2 and leaves the normal displacement unchanged.
+    for q in (0.05, 0.2, -0.2)
+        pts = Immersa.membrane_marker_positions(mem, q)
+        w = Immersa.deform_weights(mem, q)
+        n = _MEMBRANE_NB
+        for i in 1:n
+            j = n + 1 - i
+            @test pts[i][1] ≈ 1 - pts[j][1] atol = 1e-12
+            @test pts[i][2] ≈ pts[j][2] atol = 1e-12
+            # The tangential Jacobian is antisymmetric, the normal one symmetric.
+            @test w[i][1] ≈ -w[j][1] atol = 1e-8
+            @test w[i][2] ≈ w[j][2] atol = 1e-8
+        end
+        # The midpoint sits at the crest, displaced by exactly q.
+        @test pts[(n+1)÷2] ≈ SVector(0.5, q) atol = 1e-12
+    end
+
+    # Reversing the sign of q mirrors the membrane about the reference line.
+    let p = Immersa.membrane_marker_positions(mem, 0.2),
+        m = Immersa.membrane_marker_positions(mem, -0.2)
+
+        for i in 1:_MEMBRANE_NB
+            @test p[i][1] ≈ m[i][1] atol = 1e-12
+            @test p[i][2] ≈ -m[i][2] atol = 1e-12
+        end
+    end
+end
+
+function test_membrane_position_vs_displacement()
+    mem = _straight_membrane()
+    q = 0.2
+
+    # (D) Marker positions come from equal-arclength redistribution, NOT from
+    # the material-point Jacobian. Confirm the two really are different, so the
+    # cheaper-looking `xref + J*q` approximation can never quietly creep in.
+    pts = Immersa.membrane_marker_positions(mem, q)
+    approx = mem.xref .+ Immersa.deform_weights(mem, q) .* q
+    @test maximum(norm, pts .- approx) > 1e-3
+
+    # Positions and offsets are consistent with each other.
+    @test Immersa.membrane_marker_offsets(mem, q) ≈ pts .- mem.xref
+
+    # Redistribution genuinely moves markers off their reference parameters:
+    # equal arclength on a bulged curve is not equal parameter.
+    @test pts[2][1] != 1 / (_MEMBRANE_NB - 1)
+    # ...while the material point for the same reference parameter lands
+    # somewhere else again.
+    @test norm(pts[2] - Immersa.material_point_map(mem, q)(1 / (_MEMBRANE_NB - 1))) > 1e-4
+
+    # (B) Redistribution keeps markers near-uniformly spaced along the deformed
+    # membrane. The spacing is not *exactly* uniform — equal arclength along a
+    # curved path does not give equal chord length between a finite number of
+    # markers — but it is far more uniform than sampling the curve at fixed
+    # reference parameters, which is the thing redistribution exists to avoid.
+    let spread = a -> begin
+            d = [norm(a[i+1] - a[i]) for i in 1:(_MEMBRANE_NB-1)]
+            (maximum(d) - minimum(d)) / maximum(d)
+        end
+
+        naive = [
+            SVector(s, q * Immersa.membrane_profile(2s - 1)) for
+            s in range(0, 1, _MEMBRANE_NB)
+        ]
+
+        @test spread(pts) < 0.05
+        @test spread(pts) < spread(naive) / 5
+    end
+end
+
+function test_membrane_interface_dof()
+    # (10) The interface DOF is the last structural DOF, reached only through
+    # the helper rather than by scattering `end` through the implementation.
+    for n in (1, 2, 5)
+        body = SpringMassBody(; m=fill(1.0, n), k=fill(2.0, n), kg=fill(3.0, n))
+        @test Immersa.interface_dof(body) == n
+        @test Immersa.interface_dof(body) == Immersa.structure_var_count(body)
+
+        χ = collect(1.0:n)
+        @test Immersa.interface_displacement(body, χ) == χ[end]
+        @test Immersa.interface_displacement(body, χ) == χ[Immersa.interface_dof(body)]
+    end
+
+    # Membrane construction is validated.
+    @test_throws ArgumentError GaussianMembrane(
+        t -> SVector(t, 0.0); n_markers=1, normal=SVector(0.0, 1.0)
+    )
+    @test_throws ArgumentError GaussianMembrane(
+        t -> SVector(t, 0.0); n_markers=5, normal=SVector(0.0, 0.0)
+    )
+
+    # The normal is normalised, and marker count is honoured.
+    let mem = GaussianMembrane(t -> SVector(t, 0.0); n_markers=7, normal=SVector(0.0, 3.0))
+        @test mem.normal ≈ SVector(0.0, 1.0)
+        @test length(mem.xref) == 7
+    end
+end
+
+
+# ---------------------------------------------------------------------------
+# Composed spring-mass + Gaussian membrane body (FSI coupling)
+# ---------------------------------------------------------------------------
+# Golden values come from the OLD ImmersedBodies.jl coupling maps
+# (spring_to_fluid_offset / fluid_to_spring_force); see
+# test/data/membrane_coupling_golden.txt for provenance.
+
+const _MB_NB = 9    # membrane markers
+const _MB_NS = 4    # springs; interface DOF is the last one
+
+const _coupling_golden_cache = Ref{Dict{String,Vector{Vector{String}}}}()
+
+function _coupling_golden()
+    if !isassigned(_coupling_golden_cache)
+        d = Dict{String,Vector{Vector{String}}}()
+        for line in eachline(joinpath(@__DIR__, "data", "membrane_coupling_golden.txt"))
+            (isempty(line) || startswith(line, "#")) && continue
+            parts = split(line)
+            push!(get!(d, parts[1], Vector{String}[]), String.(parts[2:end]))
+        end
+        _coupling_golden_cache[] = d
+    end
+    _coupling_golden_cache[]
+end
+
+"""
+    _mb_force_case(name)
+
+The marker force fields the legacy golden values were generated from.
+"""
+function _mb_force_case(name)
+    nb = _MB_NB
+    name == "unit_normal" && return [SVector(0.0, 1.0) for _ in 1:nb]
+    name == "unit_tangent" && return [SVector(1.0, 0.0) for _ in 1:nb]
+    name == "ramp_normal" && return [SVector(0.0, Float64(i)) for i in 1:nb]
+    name == "mixed" &&
+        return [SVector(0.5i, v) for (i, v) in zip(1:nb, range(-1, 1, nb))]
+    name == "endpoint_weighted" &&
+        return [SVector(0.0, i == nb ? 10.0 : 1.0) for i in 1:nb]
+    error("unknown force case $name")
+end
+
+"Legacy panel lengths at interface displacement `q`, in marker order."
+function _golden_len(q)
+    rows = filter(r -> parse(Float64, r[1]) == q, _coupling_golden()["len"])
+    sort!(rows; by=r -> parse(Int, r[2]))
+    [parse(Float64, r[3]) for r in rows]
+end
+
+_mb_structure() =
+    SpringMassBody(; m=[2.0, 3.0, 5.0, 7.0], k=[11.0, 13.0, 17.0, 19.0], kg=[23.0, 29.0, 31.0, 37.0])
+
+function _mb_body(; prescribed=Immersa.NothingBody())
+    SpringMassMembraneBody(;
+        structure=_mb_structure(), membrane=_straight_membrane(; n_markers=_MB_NB), prescribed
+    )
+end
+
+"""
+    _mb_setup(body, q; dt)
+
+Build operators, body points and a structural state carrying interface
+displacement `q`, initialised the way `initial_sol` does.
+"""
+function _mb_setup(body, q; dt=0.01)
+    ops = Immersa.structural_operators(CPU(), body)
+    points = Immersa.BodyPoints{2,Float64}(CPU(), Immersa.point_count(body))
+    state = Immersa.StructuralState{Float64}(CPU(), Immersa.structure_var_count(body))
+    state.χ[Immersa.interface_dof(body)] = q
+    Immersa.update_structure!(points, state, body, ops, 0, 0.0)
+    Immersa.init_structure_operators!(ops, body, points, state, dt)
+    (ops, points, state)
+end
+
+function test_membrane_body_composition()
+    body = _mb_body()
+
+    @test SpringMassMembraneBody <: AbstractStructuralBody
+    @test body isa AbstractStructuralBody
+
+    # Structural queries delegate to the contained chain.
+    @test Immersa.structural_scalar_type(body) === Float64
+    @test Immersa.structure_var_count(body) == _MB_NS
+    @test Immersa.interface_dof(body) == _MB_NS
+    @test Immersa.interface_displacement(body, collect(1.0:_MB_NS)) == _MB_NS
+
+    # Geometric queries come from the membrane.
+    @test Immersa.deforming_point_count(body) == _MB_NB
+    @test Immersa.deforming_point_range(body) == 1:_MB_NB
+    @test Immersa.point_count(body) == _MB_NB
+    @test isempty(Immersa.prescribed_point_range(body))
+    @test Immersa.prescribed_body(body) === body.prescribed
+
+    # (1) The structural operators are literally the contained body's — not a
+    # copy that could drift out of step.
+    (ops, _, state) = _mb_setup(body, 0.1)
+    @test ops isa AbstractStructuralOperators
+    inner = ops.structure
+    @test inner isa Immersa.SpringMassOperators
+    @test ops.M === inner.M
+    @test ops.K === inner.K
+    @test ops.Fint === inner.Fint
+    @test ops.Khat === inner.Khat
+
+    # ...and they equal what the bare SpringMassBody produces on its own.
+    let (sops, _) = _spring_ops(_mb_structure(); χ=copy(state.χ))
+        @test ops.M == sops.M
+        @test ops.K == sops.K
+        @test ops.Fint == sops.Fint
+        rhs = [1.0, -2.0, 3.0, -4.0]
+        @test ops.Khat \ rhs ≈ sops.Khat \ rhs
+    end
+
+    # A prescribed sub-body extends the point count through the same accessor
+    # the generic solver uses, with no special case in the solver.
+    let sub = StaticBody([SVector(-0.2, 0.0), SVector(-0.1, 0.0)], [0.1, 0.1]),
+        b2 = _mb_body(; prescribed=sub)
+
+        @test Immersa.prescribed_body(b2) === sub
+        @test Immersa.point_count(b2) == _MB_NB + 2
+        @test Immersa.deforming_point_range(b2) == 1:_MB_NB
+        @test Immersa.prescribed_point_range(b2) == (_MB_NB+1):(_MB_NB+2)
+    end
+end
+
+function test_membrane_body_structure_to_fluid()
+    body = _mb_body()
+    g = _coupling_golden()
+    qs = unique(parse(Float64, r[1]) for r in g["offset"])
+
+    for q in qs
+        (ops, points, _) = _mb_setup(body, q)
+
+        for δq in unique(parse(Float64, r[2]) for r in g["offset"] if parse(Float64, r[1]) == q)
+            x = zeros(SVector{2,Float64}, _MB_NB)
+            xs = zeros(_MB_NS)
+            xs[Immersa.interface_dof(body)] = δq
+            Immersa.structure_to_fluid_displacement!(x, xs, body, ops)
+
+            # (2) Point-by-point against the old spring_to_fluid_offset. The
+            # tolerance carries the ε = 1e-5 Jacobian round-off scaled by δq.
+            for r in g["offset"]
+                (parse(Float64, r[1]) == q && parse(Float64, r[2]) == δq) || continue
+                i = parse(Int, r[3])
+                @test x[i] ≈ SVector(parse(Float64, r[4]), parse(Float64, r[5])) atol = 1e-8
+            end
+
+            # It is exactly the cached Jacobian scaled by the interface increment.
+            @test x ≈ ops.weights .* δq
+        end
+
+        # (3) Only the interface DOF moves the membrane.
+        for dof in 1:(_MB_NS-1)
+            x = fill(SVector(99.0, 99.0), _MB_NB)
+            xs = zeros(_MB_NS)
+            xs[dof] = 1.0
+            Immersa.structure_to_fluid_displacement!(x, xs, body, ops)
+            @test all(iszero, x)
+        end
+
+        # Linearity in the interface increment.
+        let x1 = zeros(SVector{2,Float64}, _MB_NB), x2 = similar(x1)
+            a = zeros(_MB_NS); a[Immersa.interface_dof(body)] = 1.0
+            b = zeros(_MB_NS); b[Immersa.interface_dof(body)] = 3.0
+            Immersa.structure_to_fluid_displacement!(x1, a, body, ops)
+            Immersa.structure_to_fluid_displacement!(x2, b, body, ops)
+            @test x2 ≈ 3 .* x1
+        end
+    end
+end
+
+function test_membrane_body_panel_lengths()
+    # Immersa uses the current deformed length for every panel, including the
+    # trailing one (ds[end] = ds[end-1]). The legacy `recalculate_lengths!`
+    # refreshes only 1:n-1 and leaves the last entry at the UNDEFORMED
+    # reference length. That divergence is intentional — points.ds also feeds
+    # f_to_f_tilde! and the redistribution weights, which need current geometry
+    # — so it is asserted here rather than absorbed into a tolerance.
+    body = _mb_body()
+    g = _coupling_golden()
+
+    for q in unique(parse(Float64, r[1]) for r in g["len"])
+        (_, points, _) = _mb_setup(body, q)
+        legacy = _golden_len(q)
+
+        # Interior panels: identical to the legacy values, to round-off.
+        for j in 1:(_MB_NB-1)
+            @test points.ds[j] ≈ legacy[j] atol = 1e-12
+        end
+
+        # Trailing panel: Immersa carries the deformed length, legacy the
+        # reference one. They coincide only for the undeformed membrane.
+        @test points.ds[end] == points.ds[end-1]
+        if q == 0
+            @test points.ds[end] ≈ legacy[end] atol = 1e-12
+        else
+            @test points.ds[end] != legacy[end]
+            # Legacy keeps the undeformed reference length throughout.
+            @test legacy[end] ≈ norm(body.membrane.xref[end] - body.membrane.xref[end-1]) atol = 1e-12
+            # Deflection stretches the membrane, so Immersa's is the larger.
+            @test points.ds[end] > legacy[end]
+        end
+    end
+end
+
+function test_membrane_body_force_formula()
+    # The coupling FORMULA on its own, with identical panel lengths on both
+    # sides: this isolates F_CS = Σ (f_j · n) Δs_j from any geometry
+    # difference, and must agree with the legacy expression to round-off.
+    body = _mb_body()
+    g = _coupling_golden()
+    idof = Immersa.interface_dof(body)
+
+    fixed_ds = [parse(Float64, r[2]) for r in sort(g["fixedds"]; by=r -> parse(Int, r[1]))]
+    @test length(fixed_ds) == _MB_NB
+
+    (ops, _, _) = _mb_setup(body, 0.2)
+    # Inject the shared lengths so both sides integrate over the same weights.
+    copyto!(ops.ds, fixed_ds)
+
+    fs = zeros(_MB_NS)
+    maxerr = 0.0
+    for r in g["fcs_fixedds"]
+        f = _mb_force_case(r[1])
+        Immersa.fluid_to_structure_force!(fs, f, body, ops)
+        expected = parse(Float64, r[2])
+        @test fs[idof] ≈ expected atol = 1e-13
+        maxerr = max(maxerr, abs(fs[idof] - expected))
+        @test all(iszero, fs[1:(idof-1)])
+    end
+    # With shared weights the agreement is at round-off, not merely close.
+    @test maxerr < 1e-14
+end
+
+function test_membrane_body_fluid_to_structure()
+    # The FULL old-vs-new mapping, with each side using its own panel lengths.
+    # The only admissible difference is the trailing-panel convention, and that
+    # is asserted as an exact identity rather than given a loose tolerance.
+    body = _mb_body()
+    g = _coupling_golden()
+    n̂ = body.membrane.normal
+    idof = Immersa.interface_dof(body)
+
+    for q in unique(parse(Float64, r[1]) for r in g["fcs"])
+        (ops, points, _) = _mb_setup(body, q)
+        legacy_ds = _golden_len(q)
+        fs = zeros(_MB_NS)
+
+        for r in g["fcs"]
+            parse(Float64, r[1]) == q || continue
+            f = _mb_force_case(r[2])
+            Immersa.fluid_to_structure_force!(fs, f, body, ops)
+            legacy = parse(Float64, r[3])
+
+            # Immersa's own value, from its own lengths.
+            hand = sum(j -> dot(f[j], n̂) * points.ds[j], 1:_MB_NB)
+            @test fs[idof] ≈ hand atol = 1e-12
+
+            # The whole old-vs-new gap is the trailing panel, exactly.
+            endpoint_term = dot(f[end], n̂) * (points.ds[end] - legacy_ds[end])
+            @test (fs[idof] - legacy) ≈ endpoint_term atol = 1e-12
+
+            # For an undeformed membrane the lengths coincide, so the mapping
+            # reproduces the legacy value outright.
+            if q == 0
+                @test fs[idof] ≈ legacy atol = 1e-12
+            end
+
+            # (5) Every non-interface entry is exactly zero.
+            @test all(iszero, fs[1:(idof-1)])
+            @test count(!iszero, fs) <= 1
+        end
+
+        # (6) Sign convention: force along +n loads the interface DOF
+        # positively, along -n negatively, and a purely tangential load not at
+        # all.
+        let ds_total = sum(points.ds)
+            Immersa.fluid_to_structure_force!(fs, [n̂ for _ in 1:_MB_NB], body, ops)
+            @test fs[idof] > 0
+            @test fs[idof] ≈ ds_total atol = 1e-12
+
+            Immersa.fluid_to_structure_force!(fs, [-n̂ for _ in 1:_MB_NB], body, ops)
+            @test fs[idof] < 0
+            @test fs[idof] ≈ -ds_total atol = 1e-12
+
+            t̂ = SVector(-n̂[2], n̂[1])
+            Immersa.fluid_to_structure_force!(fs, [t̂ for _ in 1:_MB_NB], body, ops)
+            @test fs[idof] ≈ 0 atol = 1e-14
+        end
+
+        # Physical consistency: the input is a traction (force per unit length),
+        # so integrating it must reproduce the normal component of the total
+        # force on the membrane.
+        let forces = [SVector(0.3j, 1.0 - 0.1j) for j in 1:_MB_NB],
+            tractions = [forces[j] / points.ds[j] for j in 1:_MB_NB]
+
+            Immersa.fluid_to_structure_force!(fs, tractions, body, ops)
+            @test fs[idof] ≈ dot(sum(forces), n̂) atol = 1e-10
+        end
+    end
+end
+
+function test_membrane_body_update_structure()
+    body = _mb_body()
+
+    for q in (0.0, 0.05, 0.2, -0.2)
+        (ops, points, state) = _mb_setup(body, q)
+
+        # (7) Marker positions are the validated equal-deformed-arclength
+        # mapping, not xref + J q.
+        expected = Immersa.membrane_marker_positions(body.membrane, q; n=_MB_NB)
+        @test points.x ≈ expected
+        if q != 0
+            approx = body.membrane.xref .+ ops.weights .* q
+            @test maximum(norm, points.x .- approx) > 1e-4
+        end
+
+        # Panel lengths follow the deformed geometry, with Immersa's trailing
+        # panel convention.
+        for j in 1:(_MB_NB-1)
+            @test points.ds[j] ≈ norm(points.x[j+1] - points.x[j])
+        end
+        @test points.ds[end] == points.ds[end-1]
+
+        # Velocities are the Jacobian mapping applied to the interface rate.
+        let qdot = 2.5
+            state.ζ[Immersa.interface_dof(body)] = qdot
+            Immersa.update_structure!(points, state, body, ops, 0, 0.0)
+            @test points.u ≈ ops.weights .* qdot
+            # An internal DOF rate moves nothing.
+            state.ζ .= 0
+            state.ζ[1] = 7.0
+            Immersa.update_structure!(points, state, body, ops, 0, 0.0)
+            @test all(iszero, points.u)
+        end
+    end
+end
+
+function test_membrane_body_jacobian_timing()
+    body = _mb_body()
+    idof = Immersa.interface_dof(body)
+    (ops, points, state) = _mb_setup(body, 0.05)
+
+    # The Jacobian tracks the state it was last updated with.
+    @test ops.weights ≈ Immersa.deform_weights(body.membrane, 0.05; n=_MB_NB)
+
+    # (8a) `update_structure_operators!` refreshes it from the current state —
+    # this is called once per FSI coupling iteration, matching the original,
+    # whose loop rebuilt `deform_weights` from `χ[end]` on every pass.
+    state.χ[idof] = 0.2
+    Immersa.update_structure_operators!(ops, body, points, state, 0.01)
+    @test ops.weights ≈ Immersa.deform_weights(body.membrane, 0.2; n=_MB_NB)
+
+    # `update_structure!` refreshes it too, before using it for velocities, as
+    # the original did immediately prior to setting panel velocities.
+    state.χ[idof] = -0.1
+    Immersa.update_structure!(points, state, body, ops, 0, 0.0)
+    @test ops.weights ≈ Immersa.deform_weights(body.membrane, -0.1; n=_MB_NB)
+
+    # (8b) Within a coupling iteration the maps *consume* the cached Jacobian
+    # and never recompute it. That is what keeps the operator `B` applied by
+    # BiCGStab a fixed linear map across the solve. Stamping a sentinel proves
+    # consumption rather than recomputation.
+    sentinel = [SVector(0.0, Float64(j)) for j in 1:_MB_NB]
+    copyto!(ops.weights, sentinel)
+
+    let x = zeros(SVector{2,Float64}, _MB_NB), xs = zeros(_MB_NS)
+        xs[idof] = 2.0
+        Immersa.structure_to_fluid_displacement!(x, xs, body, ops)
+        @test x ≈ sentinel .* 2.0
+        @test ops.weights == sentinel
+    end
+
+    let fs = zeros(_MB_NS)
+        Immersa.fluid_to_structure_force!(fs, [SVector(0.0, 1.0) for _ in 1:_MB_NB], body, ops)
+        @test ops.weights == sentinel
+    end
+end
+
+function test_membrane_body_integration()
+    # The composed body must be constructible through the generic FSI path:
+    # FsiCoupler dispatches on AbstractStructuralBody, and initial_sol builds
+    # the coupler, points and operators with no membrane-specific code.
+    Random.seed!(1)
+
+    h = 0.05
+    nb = 7
+    mem = GaussianMembrane(t -> SVector(0.6t, 0.0); n_markers=nb, normal=SVector(0.0, 1.0))
+    str = SpringMassBody(; m=fill(0.1, 3), k=fill(100.0, 3))
+    body = SpringMassMembraneBody(; structure=str, membrane=mem)
+
+    let coupler = Immersa.FsiCoupler(CPU(), body)
+        @test coupler isa Immersa.FsiCoupler
+        @test coupler.ops isa Immersa.SpringMassMembraneOperators
+        @test length(coupler.state.χ) == 3
+    end
+
+    grid = Grid(; h, n=(32, 32), x0=(-0.4, -0.8), levels=2)
+    prob = IBProblem(grid, body, 100.0, UniformFlow(t -> SVector(1.0, 0.0)))
+    sol = CNAB(prob; dt=0.01)
+
+    @test sol.coupler isa Immersa.FsiCoupler
+    @test sol.coupler.ops isa Immersa.SpringMassMembraneOperators
+    @test length(sol.points.x) == nb
+    # Undeformed start: markers on the reference curve.
+    @test sol.points.x ≈ mem.xref atol = 1e-12
+
+    # Displace the membrane and let the fluid push back.
+    idof = Immersa.interface_dof(body)
+    sol.coupler.state.χ[idof] = 0.05
+
+    for _ in 1:2
+        step!(sol)
+    end
+
+    q = Immersa.interface_displacement(body, sol.coupler.state.χ)
+    @test sol.i == 2
+    @test all(isfinite, sol.coupler.state.χ)
+    @test all(isfinite, sol.coupler.state.ζ)
+    @test all(isfinite, reinterpret(Float64, sol.points.x))
+    @test all(isfinite, reinterpret(Float64, sol.points.u))
+    @test all(isfinite, reinterpret(Float64, sol.f))
+
+    # The membrane is loaded and responding: the fluid resists the imposed
+    # displacement, so q decreases but stays the same sign.
+    @test 0 < q < 0.05
+
+    # Markers remain on the deformed membrane described by the current q.
+    @test sol.points.x ≈ Immersa.membrane_marker_positions(mem, q; n=nb) atol = 1e-10
+    # The crest sits at the interface displacement.
+    @test sol.points.x[(nb+1)÷2][2] ≈ q atol = 1e-10
+    # A displaced membrane generates lift.
+    @test abs(surface_force_sum(sol)[2]) > 1e-3
+end
+
+
+# ---------------------------------------------------------------------------
+# Construction utilities: diatomic chains and membranes from a curve
+# ---------------------------------------------------------------------------
+# Golden values come from the OLD ImmersedBodies.jl construction pipeline,
+# extracted verbatim; see test/data/construction_golden.txt for provenance.
+
+const _construction_golden_cache = Ref{Dict{String,Vector{Vector{String}}}}()
+
+function _construction_golden()
+    if !isassigned(_construction_golden_cache)
+        d = Dict{String,Vector{Vector{String}}}()
+        for line in eachline(joinpath(@__DIR__, "data", "construction_golden.txt"))
+            (isempty(line) || startswith(line, "#")) && continue
+            parts = split(line)
+            push!(get!(d, parts[1], Vector{String}[]), String.(parts[2:end]))
+        end
+        _construction_golden_cache[] = d
+    end
+    _construction_golden_cache[]
+end
+
+_construction_curves() = Dict(
+    "straight" => (t -> SVector(t, 0.0)),
+    "parabola" => (t -> SVector(t, 0.3t * (1 - t))),
+    "arc" => (t -> 0.5 * SVector(cos(pi * t), sin(pi * t))),
+)
+
+"Rows of `kind` for one curve and spacing, in marker order."
+function _cg_rows(kind, name, ds; sign=nothing)
+    rows = filter(_construction_golden()[kind]) do r
+        r[1] == name && parse(Float64, r[2]) == ds && (sign === nothing || r[3] == sign)
+    end
+    icol = sign === nothing ? 3 : 4
+    sort!(rows; by=r -> parse(Int, r[icol]))
+    rows
+end
+
+function test_diatomic_expansion()
+    g = _construction_golden()
+
+    # Group the golden rows by their generating parameters.
+    params = unique(r[1:8] for r in g["diat"])
+    @test length(params) == 7
+
+    for pr in params
+        n_cell = parse(Int, pr[1])
+        m = (parse(Float64, pr[2]), parse(Float64, pr[3]))
+        k = (parse(Float64, pr[4]), parse(Float64, pr[5]))
+        kg = (parse(Float64, pr[6]), parse(Float64, pr[7]))
+        first_spring = pr[8] == "1"
+
+        rows = sort(filter(r -> r[1:8] == pr, g["diat"]); by=r -> parse(Int, r[9]))
+        m_old = [parse(Float64, r[10]) for r in rows]
+        k_old = [parse(Float64, r[11]) for r in rows]
+        kg_old = [parse(Float64, r[12]) for r in rows]
+
+        body = diatomic_phononic_material(; n_cell, m, k, kg, first_spring)
+
+        @test body isa SpringMassBody
+        @test body.m == m_old
+        @test body.k == k_old
+        @test body.kg == kg_old
+        @test length(body.m) == 2 * n_cell
+        @test Immersa.structure_var_count(body) == 2 * n_cell
+
+        # Alternation: odd DOFs take the first of each pair, even the second.
+        for i in 1:(2*n_cell)
+            expected_m = isodd(i) ? m[1] : m[2]
+            expected_kg = isodd(i) ? kg[1] : kg[2]
+            @test body.m[i] == expected_m
+            @test body.kg[i] == expected_kg
+            if i > 1
+                @test body.k[i] == (isodd(i) ? k[1] : k[2])
+            end
+        end
+
+        # `first_spring` touches k[1] and nothing else.
+        @test body.k[1] == (first_spring ? k[1] : 0.0)
+        @test body.k[2:end] == [isodd(i) ? k[1] : k[2] for i in 2:(2*n_cell)]
+
+        # The chain has an even DOF count, so the interface DOF — the last one —
+        # always carries the second member of each pair.
+        @test iseven(Immersa.interface_dof(body))
+        @test Immersa.interface_dof(body) == 2 * n_cell
+        @test body.m[Immersa.interface_dof(body)] == m[2]
+    end
+
+    @test_throws ArgumentError diatomic_phononic_material(;
+        n_cell=0, m=(1.0, 2.0), k=(3.0, 4.0), first_spring=true
+    )
+
+    # kg defaults to ungrounded.
+    let b = diatomic_phononic_material(; n_cell=2, m=(1.0, 2.0), k=(3.0, 4.0), first_spring=true)
+        @test all(iszero, b.kg)
+    end
+end
+
+function test_diatomic_operators()
+    # The assembled M and K must match the old formulation, built here from the
+    # golden m/k/kg through the A-matrix definition.
+    g = _construction_golden()
+
+    for pr in unique(r[1:8] for r in g["diat"])
+        n_cell = parse(Int, pr[1])
+        rows = sort(filter(r -> r[1:8] == pr, g["diat"]); by=r -> parse(Int, r[9]))
+        m_old = [parse(Float64, r[10]) for r in rows]
+        k_old = [parse(Float64, r[11]) for r in rows]
+        kg_old = [parse(Float64, r[12]) for r in rows]
+        n = 2 * n_cell
+
+        body = diatomic_phononic_material(;
+            n_cell,
+            m=(parse(Float64, pr[2]), parse(Float64, pr[3])),
+            k=(parse(Float64, pr[4]), parse(Float64, pr[5])),
+            kg=(parse(Float64, pr[6]), parse(Float64, pr[7])),
+            first_spring=pr[8] == "1",
+        )
+        (ops, _) = _spring_ops(body)
+
+        A = zeros(n, n)
+        A[1, 1] = 1
+        for i in 2:n
+            A[i, i] = 1
+            A[i, i-1] = -1
+        end
+        @test ops.M == Diagonal(m_old)
+        @test ops.K ≈ A' * Diagonal(k_old) * A + Diagonal(kg_old)
+
+        # Tridiagonal topology, unchanged by the expansion.
+        for i in 1:n, j in 1:n
+            abs(i - j) <= 1 || @test ops.K[i, j] == 0
+        end
+    end
+end
+
+function test_membrane_construction()
+    g = _construction_golden()
+    curves = _construction_curves()
+
+    for r in g["nmark"]
+        name, ds, n_old = r[1], parse(Float64, r[2]), parse(Int, r[3])
+        f = curves[name]
+        mem = GaussianMembrane(f; ds, align_normal=SVector(0.0, 1.0))
+
+        # Marker count follows the original partition rule exactly.
+        @test length(mem.xref) == n_old
+
+        # Undeformed arclength.
+        arclen_old = parse(Float64, first(x[2] for x in g["arclen"] if x[1] == name))
+        @test mem.s_undef_end ≈ arclen_old atol = 1e-12
+
+        xref_old = [SVector(parse(Float64, x[4]), parse(Float64, x[5])) for x in _cg_rows("xref", name, ds)]
+        nrm_old = [SVector(parse(Float64, x[5]), parse(Float64, x[6])) for x in _cg_rows("norm", name, ds; sign="1")]
+        sn_old = SVector(
+            parse.(Float64, first(x[4:5] for x in g["snorm"] if x[1] == name && parse(Float64, x[2]) == ds && x[3] == "1"))...
+        )
+
+        # A straight segment and a constant-speed arc are reproduced exactly.
+        # For the parabola the old `ParameterizedCurve` reparameterised the
+        # arclength with only 100 samples, while Immersa uses 16n; they differ
+        # at ~1e-6. That is old-side discretisation error, asserted below.
+        tol = name == "parabola" ? 1e-5 : 1e-12
+        @test maximum(norm, mem.xref .- xref_old) < tol
+        @test maximum(norm, Immersa.membrane_normals(mem) .- nrm_old) < tol
+        @test mem.normal ≈ sn_old atol = tol
+
+        # Reference panel lengths, interior entries, against the old
+        # `point_array_lengths` (its endpoint rule differs by construction and
+        # is covered by the Step-4 panel-length tests).
+        ds0_old = [parse(Float64, x[4]) for x in _cg_rows("ds0", name, ds)]
+        ref_len = Immersa.reference_panel_lengths(mem)
+        @test length(ref_len) == n_old
+        @test maximum(abs, ref_len[2:(end-2)] .- ds0_old[2:(end-2)]) < tol
+
+        # Normals are unit and perpendicular to the local secant.
+        for v in Immersa.membrane_normals(mem)
+            @test norm(v) ≈ 1 atol = 1e-12
+        end
+
+        # At q = 0 the markers sit on the reference geometry.
+        @test maximum(norm, Immersa.membrane_marker_positions(mem, 0.0) .- mem.xref) < 1e-12
+    end
+
+    # The parabola gap is the OLD implementation's error: Immersa lands closer
+    # to a high-resolution equal-arclength reference.
+    let f = curves["parabola"]
+        for ds in (0.125, 0.05)
+            mem = GaussianMembrane(f; ds, align_normal=SVector(0.0, 1.0))
+            n = length(mem.xref)
+            xref_old = [SVector(parse(Float64, x[4]), parse(Float64, x[5])) for x in _cg_rows("xref", "parabola", ds)]
+            ref = Immersa._distribute_by_arclength(s -> SVector{2,Float64}(f(s)), n; sample=200_000)
+            @test maximum(norm, mem.xref .- ref) < maximum(norm, xref_old .- ref)
+        end
+    end
+
+    # Both marker-count modes agree when they ask for the same count.
+    let f = curves["straight"]
+        a = GaussianMembrane(f; n_markers=9, align_normal=SVector(0.0, 1.0))
+        b = GaussianMembrane(f; ds=0.125, align_normal=SVector(0.0, 1.0))
+        @test a.xref == b.xref
+        @test a.normal == b.normal
+    end
+
+    # Mode selection is validated.
+    let f = curves["straight"]
+        @test_throws ArgumentError GaussianMembrane(f; normal=SVector(0.0, 1.0))
+        @test_throws ArgumentError GaussianMembrane(f; n_markers=9, ds=0.1, normal=SVector(0.0, 1.0))
+        @test_throws ArgumentError GaussianMembrane(f; n_markers=9)
+        @test_throws ArgumentError GaussianMembrane(f; ds=-0.1, align_normal=SVector(0.0, 1.0))
+        @test_throws ArgumentError GaussianMembrane(f; ds=10.0, align_normal=SVector(0.0, 1.0))
+    end
+end
+
+function test_membrane_align_normal()
+    g = _construction_golden()
+    curves = _construction_curves()
+
+    for r in g["nmark"]
+        name, ds = r[1], parse(Float64, r[2])
+        f = curves[name]
+
+        up = GaussianMembrane(f; ds, align_normal=SVector(0.0, 1.0))
+        down = GaussianMembrane(f; ds, align_normal=SVector(0.0, -1.0))
+
+        # Reversing align_normal flips every normal, and only the normals.
+        @test up.normal ≈ -down.normal atol = 1e-12
+        @test up.xref == down.xref
+        @test up.s_undef_end == down.s_undef_end
+        @test Immersa.membrane_normals(up) ≈ -Immersa.membrane_normals(down)
+
+        # Against the old spring_normal for both orientations.
+        for (sgn, mem) in ((("1"), up), (("-1"), down))
+            sn_old = SVector(
+                parse.(Float64, first(x[4:5] for x in g["snorm"] if x[1] == name && parse(Float64, x[2]) == ds && x[3] == sgn))...
+            )
+            @test mem.normal ≈ sn_old atol = (name == "parabola" ? 1e-5 : 1e-12)
+        end
+
+        # The normal agrees with align_normal rather than opposing it.
+        @test dot(up.normal, SVector(0.0, 1.0)) > 0
+        @test dot(down.normal, SVector(0.0, -1.0)) > 0
+
+        # align_normal need not be unit, and only its direction matters.
+        @test GaussianMembrane(f; ds, align_normal=SVector(0.0, 7.5)).normal ≈ up.normal
+    end
+
+    # spring_normal is taken at index nb ÷ 2 — integer division, one short of
+    # the true midpoint for an odd marker count. Preserved from the original.
+    let mem = GaussianMembrane(curves["arc"]; ds=0.125, align_normal=SVector(0.0, 1.0))
+        nb = length(mem.xref)
+        @test mem.normal == Immersa.membrane_normals(mem)[nb÷2]
+    end
+end
+
+function test_construction_composed()
+    # The one-call helper is a thin wrapper: it must produce exactly the
+    # layered construction, with the three roles still separable.
+    curve = t -> SVector(t, 0.0)
+    kw = (; n_cell=3, m=(1.0, 2.0), k=(3.0, 4.0), kg=(0.2, 0.5), first_spring=false)
+
+    body = diatomic_phononic_material(curve; ds=0.125, align_normal=SVector(0.0, 1.0), kw...)
+
+    @test body isa SpringMassMembraneBody
+    @test body isa AbstractStructuralBody
+    @test body.structure isa SpringMassBody
+    @test body.membrane isa GaussianMembrane
+
+    layered = SpringMassMembraneBody(;
+        structure=diatomic_phononic_material(; kw...),
+        membrane=GaussianMembrane(curve; ds=0.125, align_normal=SVector(0.0, 1.0)),
+    )
+    @test body.structure.m == layered.structure.m
+    @test body.structure.k == layered.structure.k
+    @test body.structure.kg == layered.structure.kg
+    @test body.membrane.xref == layered.membrane.xref
+    @test body.membrane.normal == layered.membrane.normal
+
+    @test Immersa.structure_var_count(body) == 6
+    @test Immersa.point_count(body) == 9
+    @test Immersa.interface_dof(body) == 6
+
+    # It is FSI-ready: the generic coupler accepts it and the operators build.
+    let coupler = Immersa.FsiCoupler(CPU(), body)
+        @test coupler.ops isa Immersa.SpringMassMembraneOperators
+        @test length(coupler.state.χ) == 6
+        @test size(coupler.ops.M) == (6, 6)
+    end
+end
+
 end

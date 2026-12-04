@@ -17,6 +17,49 @@ arrays = [Array]
     @testset "problems" Tests.test_problems()
     @testset "grouped bodies" GroupedBodyTests.run_all()
     @testset "case files" CaseFileTests.run_all()
+    @testset "structural FSI" verbose = true begin
+        @testset "types" Tests.test_structural_types()
+        @testset "interface" Tests.test_structural_interface()
+        @testset "operators" Tests.test_structural_operators()
+        @testset "FsiCoupler" Tests.test_structural_coupler()
+        @testset "initial_sol" Tests.test_structural_initial_sol()
+        @testset "time step" Tests.test_structural_step()
+    end
+    @testset "spring-mass" verbose = true begin
+        @testset "types" Tests.test_spring_mass_types()
+        @testset "assembly" Tests.test_spring_mass_assembly()
+        @testset "internal force" Tests.test_spring_mass_internal_force()
+        @testset "Khat" Tests.test_spring_mass_khat()
+        @testset "sensitivity" Tests.test_spring_mass_sensitivity()
+        @testset "constant operators" Tests.test_spring_mass_constant_operators()
+        @testset "deferred interface" Tests.test_spring_mass_deferred_interface()
+    end
+    @testset "membrane kinematics" verbose = true begin
+        @testset "profile" Tests.test_membrane_profile()
+        @testset "reference recovery" Tests.test_membrane_reference_recovery()
+        @testset "vs ImmersedBodies.jl" Tests.test_membrane_against_old()
+        @testset "jacobian FD" Tests.test_membrane_jacobian_fd()
+        @testset "symmetry" Tests.test_membrane_symmetry()
+        @testset "position vs displacement" Tests.test_membrane_position_vs_displacement()
+        @testset "interface dof" Tests.test_membrane_interface_dof()
+    end
+    @testset "membrane body" verbose = true begin
+        @testset "composition" Tests.test_membrane_body_composition()
+        @testset "structure->fluid" Tests.test_membrane_body_structure_to_fluid()
+        @testset "panel lengths" Tests.test_membrane_body_panel_lengths()
+        @testset "force formula (shared ds)" Tests.test_membrane_body_force_formula()
+        @testset "fluid->structure (full)" Tests.test_membrane_body_fluid_to_structure()
+        @testset "update_structure!" Tests.test_membrane_body_update_structure()
+        @testset "jacobian timing" Tests.test_membrane_body_jacobian_timing()
+        @testset "FSI integration" Tests.test_membrane_body_integration()
+    end
+    @testset "construction" verbose = true begin
+        @testset "diatomic expansion" Tests.test_diatomic_expansion()
+        @testset "diatomic operators" Tests.test_diatomic_operators()
+        @testset "membrane from curve" Tests.test_membrane_construction()
+        @testset "align_normal" Tests.test_membrane_align_normal()
+        @testset "composed helper" Tests.test_construction_composed()
+    end
     @testset "operators" begin
         @testset "$δ" for δ in (DeltaYang3S(), DeltaRoma())
             Tests.test_delta_func(δ)
