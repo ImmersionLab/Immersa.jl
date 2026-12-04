@@ -200,36 +200,40 @@ struct PrescribedBodyCoupler{M} <: AbstractCoupler
 end
 
 """
-    FsiCoupler{T,O<:GeometricNonlinearBodyOperators,B}
+    FsiCoupler{T,O<:AbstractStructuralOperators,B}
 
-A subtype of `AbstractCoupler` for fluid–structure interaction (FSI) problems 
-with nonlinear structural dynamics.
+A subtype of `AbstractCoupler` for fluid–structure interaction (FSI) problems
+with deformable structural dynamics.
 
-This type encapsulates the structural state, geometric nonlinear operators, solver 
-tolerance, BiCGStab solver arguments, and iteration limits required for solving 
-coupled FSI problems using the CNAB time integration framework. 
+This type encapsulates the structural state, the structural operators, solver
+tolerance, BiCGStab solver arguments, and iteration limits required for solving
+coupled FSI problems using the CNAB time integration framework.
 
-The keyword constructor allows easy setup of the coupler, including automatic 
-initialization of the structural state and operators for a given `GeometricNonlinearBody`.
+The coupler is **model-agnostic**: it works with any [`AbstractStructuralBody`](@ref)
+and stores whatever [`AbstractStructuralOperators`](@ref) that body's
+`structural_operators` returns. The keyword constructor sets up the coupler,
+including automatic initialization of the structural state and operators for the
+given body. `GeometricNonlinearBody` is the only structural model currently
+shipped, but nothing here is specific to it.
 
 # Fields
 - `state::StructuralState{T}`          : Current state of the structural body (displacements, velocities, deformations), parameterized by numeric type `T`.
-- `ops::O`                             : Operator object representing the geometric nonlinear structural model.
+- `ops::O`                             : Operator object for the structural model (see [`AbstractStructuralOperators`](@ref)).
 - `tol::T`                             : Numerical tolerance for the iterative solve.
 - `bicgstabl_args::B`                  : Arguments for the BiCGStab(ℓ) iterative solver (tuple or named container).
 - `maxiter::Int`                       : Maximum iterations during the solver phase.
 
 # Arguments (via keyword constructor)
 - `backend::CPU`                       : Computation backend (CPU-based).
-- `body::GeometricNonlinearBody{N,T}`  : Nonlinear structural body with `N` spatial dimensions and numeric type `T`.
-- `tol`                                : Solver tolerance (default `1e-5`).
+- `body::AbstractStructuralBody`       : Deformable structural body. Its scalar type `T` is obtained through [`structural_scalar_type`](@ref).
+- `tol`                                : Solver tolerance (default `T(1e-5)` — the value `1e-5` in the body's own scalar type).
 - `bicgstabl_args`                     : Solver arguments (default `(; abstol=T(1e-5), reltol=T(0.0))`).
 - `maxiter::Int`                       : Maximum iterations (default `100`).
 
 # Returns
 A fully initialized `FsiCoupler` instance ready to couple the fluid and structural solvers in FSI simulations.
 """
-@kwdef struct FsiCoupler{T,O<:GeometricNonlinearBodyOperators,B} <: AbstractCoupler
+@kwdef struct FsiCoupler{T,O<:AbstractStructuralOperators,B} <: AbstractCoupler
     state::StructuralState{T}
     ops::O
     tol::T
@@ -237,17 +241,19 @@ A fully initialized `FsiCoupler` instance ready to couple the fluid and structur
     maxiter::Int
 end
 
+# The scalar type is fetched through the structural-body interface rather than read
+# off the body's type parameters, so any `AbstractStructuralBody` can supply it.
+FsiCoupler(backend::CPU, body::AbstractStructuralBody; kwargs...) =
+    FsiCoupler(backend, body, structural_scalar_type(body); kwargs...)
+
 function FsiCoupler(
     backend::CPU,
-    body::GeometricNonlinearBody{N,T};
-    tol=1e-5,
+    body::AbstractStructuralBody,
+    ::Type{T};
+    tol=T(1e-5),
     bicgstabl_args=(; abstol=T(1e-5), reltol=T(0.0)),
     maxiter=100,
-) where {N,T}
-    n = deforming_point_count(body)
-    nel = n - 1
-    nf = N * point_count(body)
-
+) where {T}
     state = StructuralState{T}(backend, structure_var_count(body))
     ops = structural_operators(backend, body)
 
@@ -419,8 +425,8 @@ end
 
 Initialize a CNAB simulation object based on the type of body in the problem.
 
-This function has two methods depending on whether `body` is a static or geometrically 
-nonlinear (deforming) body:
+This function has methods depending on whether `body` is static, prescribed-motion,
+or deformable (structural):
 
 1. **Static Body Initialization (`AbstractStaticBody`)**  
    - Constructs a temporary CNAB with a `NothingCoupler`.  
@@ -431,8 +437,8 @@ nonlinear (deforming) body:
    - Builds the final CNAB object with the coupler.  
    - Sets simulation time and initializes fluid fields.
 
-2. **Geometric Nonlinear Body Initialization (`GeometricNonlinearBody`)**  
-   - Constructs an `FsiCoupler` for nonlinear structural dynamics.  
+2. **Structural Body Initialization (`AbstractStructuralBody`)**
+   - Constructs an `FsiCoupler` for the structural dynamics.
    - Builds the CNAB object with this coupler.  
    - Sets simulation time and zeros the fluid fields.  
    - Splits prescribed and deforming points.  
@@ -442,7 +448,7 @@ nonlinear (deforming) body:
 
 # Arguments
 - `backend`                 : Computation backend (`CPU()` or GPU device).  
-- `body`                    : The body in the problem (`AbstractStaticBody` or `GeometricNonlinearBody`).  
+- `body`                    : The body in the problem (`AbstractStaticBody`, `AbstractPrescribedBody`, or `AbstractStructuralBody`).
 - `sol_args`                : Named tuple with CNAB fields and buffers.  
 - `coupler_args`            : Keyword arguments passed to the coupler constructor.
 
@@ -497,11 +503,15 @@ function initial_sol(
 end
 
 function initial_sol(
-    backend, body::GeometricNonlinearBody{N,T}, sol_args, coupler_args; precond=:auto,
+    backend, body::AbstractStructuralBody, sol_args, coupler_args; precond=:auto,
     coupling_tol=nothing,  # FSI: tolerance of the fluid–structure iteration, ‖Δχ‖∞/‖χ‖∞
-) where {N,T}
+)
+    # The scalar type comes from the structural-body interface rather than from a
+    # type parameter, so `coupling_tol` converts correctly for any structural
+    # model. For a `GeometricNonlinearBody{N,T}` this is exactly the previous
+    # `T(coupling_tol)`: `structural_scalar_type` returns that same `T`.
     if !isnothing(coupling_tol)
-        coupler_args = (; coupler_args..., tol=T(coupling_tol))
+        coupler_args = (; coupler_args..., tol=structural_scalar_type(body)(coupling_tol))
     end
     coupler = FsiCoupler(backend, body; coupler_args...)
     sol = CNAB(; sol_args..., coupler)
@@ -511,7 +521,7 @@ function initial_sol(
     i_deform = deforming_point_range(body)
     i_prescribed = prescribed_point_range(body)
 
-    init_body_points!(view(sol.points, i_prescribed), body.prescribed)
+    init_body_points!(view(sol.points, i_prescribed), prescribed_body(body))
     update_structure!(sol.points, coupler.state, body, coupler.ops, sol.i, sol.t)
     init_structure_operators!(coupler.ops, body, sol.points, coupler.state, sol.dt)
     update_weights!(sol.reg, sol.prob.grid, sol.points.x, eachindex(sol.points.x))
