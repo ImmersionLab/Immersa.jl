@@ -28,7 +28,7 @@ using Immersa
 run_case("my_case/case.toml")
 ```
 
-Start from [`examples/case_template.toml`](https://github.com/NUFgroup/Immersa.jl/blob/main/examples/case_template.toml),
+Start from [`examples/case_template.toml`](https://github.com/ImmersionLab/Immersa.jl/blob/main/examples/case_template.toml),
 which lists **every key** with its default, or copy one of the example cases in
 `examples/*/case.toml`.
 
@@ -119,10 +119,8 @@ bodies (`shape = "sphere"` or `points_file`), static or translating/oscillating
 
 ## API
 
-```@docs
-run_case
-load_case
-build_case
-build_solver
-CaseConfigError
-```
+The functions behind case files ([`run_case`](@ref Immersa.run_case),
+[`load_case`](@ref Immersa.load_case), [`build_case`](@ref Immersa.build_case),
+[`build_solver`](@ref Immersa.build_solver) and
+[`CaseConfigError`](@ref Immersa.CaseConfigError)) are documented, together with the
+rest of `src/config/`, on the [Case files API page](@ref api-config).

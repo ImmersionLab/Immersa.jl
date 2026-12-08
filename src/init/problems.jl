@@ -359,6 +359,9 @@ function CNAB(
     sol
 end
 
+# FastIBPM ignores `precond` (it uses a precomputed inverse or BiCGStab, not the
+# preconditioned CG). The kwarg is accepted only for a uniform call interface.
+# The precomputed (direct) static path ignores `coupling_tol` likewise.
 """
     coupling_Binv(sol0, body, formulation)
 
@@ -384,9 +387,6 @@ reuse the `FastIBPM` precompute shortcut.
 `nothing` selects the per-formulation default (`FASTIBPM_COUPLING_ABSTOL` for the
 FastIBPM BiCGStab, the `CNAB_Binv_Iterative` default for the IBPM CG).
 """
-# FastIBPM ignores `precond` (it uses a precomputed inverse or BiCGStab, not the
-# preconditioned CG). The kwarg is accepted only for a uniform call interface.
-# The precomputed (direct) static path ignores `coupling_tol` likewise.
 coupling_Binv(sol0::CNAB, ::AbstractStaticBody, ::FastIBPM; precond=:auto, coupling_tol=nothing) =
     B_inverse_rigid(sol0)
 # A group of static bodies never moves either: same precompute.
@@ -456,7 +456,6 @@ or deformable (structural):
 A fully initialized `CNAB` object ready for time integration, configured according 
 to the type of body and the specified coupling strategy.
 """
-
 function initial_sol(
     backend, body::AbstractStaticBody, sol_args, coupler_args; precond=:auto, coupling_tol=nothing
 )

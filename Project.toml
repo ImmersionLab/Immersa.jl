@@ -1,7 +1,7 @@
 name = "Immersa"
 uuid = "85cb7101-fa04-42ca-aa22-643afc162d9a"
 version = "0.1.0"
-authors = ["NUFGroup and contributors"]
+authors = ["ImmersionLab and contributors"]
 
 [deps]
 AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"

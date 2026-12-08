@@ -1,5 +1,8 @@
 # Immersa
 
+[![Docs (dev)](https://img.shields.io/badge/docs-dev-blue.svg)](https://immersionlab.github.io/Immersa.jl/dev/)
+[![Documentation](https://github.com/ImmersionLab/Immersa.jl/actions/workflows/docs.yml/badge.svg)](https://github.com/ImmersionLab/Immersa.jl/actions/workflows/docs.yml)
+
 *Immersa.jl* is a Julia package that implements immersed boundary methods for the numerical solution of strongly coupled fluid–structure interaction (FSI) problems governed by the incompressible Navier–Stokes equations.
 
 The package includes implementations of:
@@ -10,12 +13,14 @@ Prescribed structural deformations are supported in both 2D and 3D flows. Strong
 
 The code uses [KernelAbstractions.jl](https://juliagpu.github.io/KernelAbstractions.jl/stable/) for parallel execution on both CPUs and GPUs. It also supports automatic differentiation via [ForwardDiff.jl](https://juliadiff.org/ForwardDiff.jl/stable/) to compute sensitivities of solver outputs.
 
+Full documentation: https://immersionlab.github.io/Immersa.jl/dev/
+
 ## Installation
 Install the latest version of Julia, then start it and and add the *Immersa* package:
 
 ```julia
 using Pkg
-Pkg.add(url="https://github.com/NUFgroup/Immersa.jl")
+Pkg.add(url="https://github.com/ImmersionLab/Immersa.jl")
 using Immersa
 ```
 
@@ -61,7 +66,7 @@ Contributions are welcome and appreciated! If you would like to improve Immersa.
 ### 1. Fork and clone the repository
 
 ```bash
-git clone https://github.com/NUFgroup/Immersa.jl.git
+git clone https://github.com/ImmersionLab/Immersa.jl.git
 cd Immersa.jl
 ```
 

@@ -239,7 +239,7 @@ end
     update_weights!(reg::Reg, grid::StretchedGrid{N}, xbs, ibs)
 
 `StretchedGrid` method of [`update_weights!`](@ref). Identical to the uniform one
-except that the stencil base index is found with [`_reg_base_index`](@ref) (the
+except that the stencil base index is found with `_reg_base_index` (the
 uniform `round((xb-x₀)/h)` map is wrong on a stretched grid) and the delta
 function is normalized by `gridstep = Δx_min`. The body sits in the uniform core,
 so the delta function itself is unchanged.

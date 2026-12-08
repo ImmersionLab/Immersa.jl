@@ -133,6 +133,8 @@ function multidomain_interpolate!(ωb, ω; n)
     ωb
 end
 
+# TODO: `dir` is unused in both 2D and 3D methods — present for interface consistency with the
+# caller in multidomain_interpolate!. Decide whether to keep it or remove it from the signature.
 """
     multidomain_interpolate(ωᵢ, (i, j, k), dir, I¹; n)
 
@@ -142,8 +144,6 @@ Interpolation kernel used by `multidomain_interpolate!`.
 - **3D** (`CartesianIndex{3}`): bilinear interpolation on the face plane,
   accounting for the staggered offset of component `i`.
 """
-# TODO: `dir` is unused in both 2D and 3D methods — present for interface consistency with the
-# caller in multidomain_interpolate!. Decide whether to keep it or remove it from the signature.
 function multidomain_interpolate(ωᵢ, (i, j, k), dir, I¹::CartesianIndex{2}; n)
     δ = axisunit(Val(2))
     I² = CartesianIndex(ntuple(dim -> n[dim] ÷ 4 + fld(I¹[dim], 2), 2))
@@ -204,7 +204,7 @@ geometry, which differs between the two staggerings:
   - `Loc_ω` (`Edge{Dual}`) — streamfunction-vorticity: `bc` holds the inter-level
     Dirichlet values of ψ; see [`_add_laplacian_bc_sv!`](@ref).
   - `Loc_u` (`Edge{Primal}`) — primitive variables: `bc` holds the prescribed
-    velocity on the domain boundary (`bc1`); see [`_add_laplacian_bc_primitive!`](@ref).
+    velocity on the domain boundary (`bc1`); see `_add_laplacian_bc_primitive!`.
 
 # Arguments
 - `rhs`: interior arrays for the Laplacian RHS (modified in-place).
