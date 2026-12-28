@@ -41,7 +41,27 @@ IMAP is uniform-`Grid` only — `formulation_state` refuses anything else at
 construction — so unlike `IBPM` there is no grid dispatch here.
 """
 
-function _step!(sol::CNAB, f::IMAP)
+# Effective truncation order of `Bᴺ`. The explicit-viscous variants have
+# `A = (1/Δt)I` exactly, so `Bᴺ = Δt I` — which is precisely what `Ainv_IMAP!`
+# returns at `n_taylor = 1`. They therefore need no separate operator path: the
+# prediction changes, and everything downstream follows from this one number.
+_imap_n_taylor(sol::CNAB) =
+    sol.coupler.Binv.viscous === :cn ? sol.state.n_taylor : 1
+
+# The IMAP step dispatches on the grid type, as `IBPM` does. The uniform pipeline
+# keeps the Crank-Nicolson viscous term and its Neumann series; the stretched one
+# treats the viscous term explicitly (`Bᴺ = Δt M⁻¹` exactly) — see `IMAPCoupling`.
+_step!(sol::CNAB, f::IMAP) = _step!(sol, f, sol.prob.grid)
+
+function _step!(sol::CNAB, f::IMAP, grid::StretchedGrid)
+    prediction_step!(sol, f, grid)
+    pressure_step!(sol, f, grid)
+    correction_step!(sol, f, grid)
+    recover_force!(sol, f)
+    recover_velocity!(sol, f)
+end
+
+function _step!(sol::CNAB, f::IMAP, ::Grid)
     prediction_step!(sol, f)
     pressure_step!(sol, f)
     correction_step!(sol, f)
@@ -98,10 +118,23 @@ function prediction_step!(sol::CNAB{N,T}, ::IMAP) where {N,T}
     rot!(grid_view(st.ω, grid, Loc_ω, ExcludeBoundary()), st.u_full; h)
 
     # --- the terms that get projected ---------------------------------------
-    # r1 = (ν/2) L qⁿ   (homogeneous Laplacian; boundary part added via bc1 below)
+    # The viscous term (homogeneous Laplacian; its boundary part is added via bc1
+    # below). Crank-Nicolson leaves the `q^{n+1}` half implicit inside `Bᴺ` and
+    # puts `(ν/2)L qⁿ` here; the explicit variants put the whole `ν L qⁿ` at level
+    # `n` and leave `Bᴺ = Δt I`. For `:ab2` it is folded into the Adams-Bashforth
+    # history below, beside the convective term, so r1 starts empty here.
     r1 = st.r1
     q = st.q
-    _apply_aL!(r1, q, ν / 2, h)
+    if cpl.viscous === :cn
+        _apply_aL!(r1, q, ν / 2, h)
+    elseif cpl.viscous === :euler
+        _apply_aL!(r1, q, ν, h)
+    else
+        for i in eachindex(r1)
+            r1i = r1[i]
+            @loop backend (I in interior(i)) r1i[I] = 0
+        end
+    end
 
     nonlin_full = st.nonlin_count == length(st.nonlin)
 
@@ -118,6 +151,16 @@ function prediction_step!(sol::CNAB{N,T}, ::IMAP) where {N,T}
 
     # New nonlinear term N^n = u×ω, overwriting the newest history slot.
     nonlinear!(st.nonlin[end], st.u_full, st.ω)
+    if cpl.viscous === :ab2
+        # Fold `ν L qⁿ` into the same slot, so the existing AB2 weights advance
+        # the viscous and convective terms together. (`work.tmp` is free here —
+        # `Ainv_IMAP!` has not run yet this step.)
+        _apply_aL!(st.work.tmp, q, ν, h)
+        for i in eachindex(st.nonlin[end])
+            Ni, ti = st.nonlin[end][i], st.work.tmp[i]
+            @loop backend (I in interior(i)) Ni[I] += ti[I]
+        end
+    end
     cnew = nonlin_full ? β[end] : one(T)                       # AB2 weight, or 1 (Euler) on step 1
     for i in eachindex(r1)
         r1i, Ni = r1[i], st.nonlin[end][i]
@@ -127,6 +170,9 @@ function prediction_step!(sol::CNAB{N,T}, ::IMAP) where {N,T}
     # bc1: viscous boundary contribution of the prescribed ∂D velocity, added
     # *before* the projection (the document's `P bc1`). As in the IBPM method,
     # `add_laplacian_bc!` needs the interior-unknown view, not the haloed field.
+    # The coefficient is ν/h² for every variant: Crank-Nicolson's two halves sum
+    # to ν, forward Euler's single term is ν, and the AB2 weights sum to one — the
+    # last two for a *steady* boundary velocity, which is what `u0` supplies here.
     r1_interior = map(a -> @view(a[CartesianIndices(Base.IdentityUnitRange.(_interior_range(a)))]), r1)
     add_laplacian_bc!(r1_interior, Loc_u, ν / h^2, background_velocity(sol.prob.u0, sol.t), grid)
 
@@ -145,7 +191,7 @@ function prediction_step!(sol::CNAB{N,T}, ::IMAP) where {N,T}
     # Intermediate velocity q* = A⁻¹ r1 ≈ Bᴺ r1, with the projected series.
     Ainv_IMAP!(
         st.q_star, r1, st.work.term, st.work.tmp, cpl.proj;
-        a, dt, n_taylor=st.n_taylor, h, symmetric=cpl.symmetric,
+        a, dt, n_taylor=_imap_n_taylor(sol), h, symmetric=cpl.symmetric,
     )
 
     st.nonlin_count = min(st.nonlin_count + 1, length(st.nonlin))
@@ -190,7 +236,7 @@ function pressure_step!(sol::CNAB{N,T}, ::IMAP) where {N,T}
     # Solve GᵀBᴺG φ = rhs_φ, warm-started from the previous pressure.
     cpl.solve(
         st.φ, st.rhs_φ, cpl.proj, st.work, IMAP();
-        h, a=_A_factor(sol), dt=sol.dt, n_taylor=st.n_taylor, symmetric=cpl.symmetric,
+        h, a=_A_factor(sol), dt=sol.dt, n_taylor=_imap_n_taylor(sol), symmetric=cpl.symmetric,
     )
     sol
 end
@@ -227,7 +273,7 @@ function correction_step!(sol::CNAB{N,T}, ::IMAP) where {N,T}
     sol.f_tilde .-= cpl.proj.λ
     Ainv_IMAP!(
         st.work.y, st.work.q, st.work.term, st.work.tmp, cpl.proj;
-        a, dt, n_taylor=st.n_taylor, h, symmetric=cpl.symmetric,
+        a, dt, n_taylor=_imap_n_taylor(sol), h, symmetric=cpl.symmetric,
     )
     for i in eachindex(st.q)
         R = CartesianIndices(cell_axes(grid, Loc_u(i), ExcludeBoundary()))
@@ -284,15 +330,22 @@ This is a diagnostic: `f̃` never re-enters the solve.
 function recover_force!(sol::CNAB{N,T}, ::IMAP) where {N,T}
     st = sol.state
     ν = one(T) / sol.prob.Re
-    h = sol.prob.grid.h
     proj = sol.coupler.Binv.proj
 
     # (ν/2) L q^{n+1} into scratch (free now that `Ainv_IMAP!` is done), then its
     # multiplier, added to the qⁿ half stashed by the prediction step.
-    _apply_aL!(st.work.tmp, st.q, ν / 2, h)
-    with_arrays_like(sol.body_pool, sol.f_tilde) do λ
-        constraint_multiplier!(λ, proj, st.work.tmp)
-        sol.f_tilde .+= λ
+    # Crank-Nicolson splits the viscous term across levels n and n+1, so the
+    # `q^{n+1}` half is still outstanding. The explicit variants put the whole
+    # viscous term at level n, inside the bundle the prediction already projected,
+    # so both multipliers are already accumulated and there is nothing to add —
+    # the force recovery becomes entirely free.
+    if sol.coupler.Binv.viscous === :cn
+        # `h` only exists on a uniform grid — and `:cn` only runs there.
+        _apply_aL!(st.work.tmp, st.q, ν / 2, sol.prob.grid.h)
+        with_arrays_like(sol.body_pool, sol.f_tilde) do λ
+            constraint_multiplier!(λ, proj, st.work.tmp)
+            sol.f_tilde .+= λ
+        end
     end
     sol
 end
@@ -303,3 +356,168 @@ end
 # formulations cannot drift apart.
 recover_velocity!(sol::CNAB, ::IMAP) = recover_velocity!(sol, IBPM())
 update_outflow!(sol::CNAB, ::IMAP) = update_outflow!(sol, IBPM())
+
+# ===========================================================================
+# Manifold-projection (IMAP) time step — StretchedGrid pipeline
+# ===========================================================================
+#
+# Parallel to the uniform IMAP stepping above, with two differences, both from
+# the viscous term being explicit here (`viscous = :euler` or `:ab2`):
+#
+#   * `A = (1/Δt)M` exactly, so the prediction is a scaling rather than a series:
+#     `q* = Δt M⁻¹ r1`. Equivalently — and this is how it is written — build `r1`
+#     in *physical* form and take `q* = Δt r1`. That differs from the `IBPM`
+#     stretched pipeline, which mass-weights `r1` because its `Bᴺ` carries the
+#     trailing `M⁻¹`.
+#   * The correction applies `P M⁻¹`, mass division first (see `B_mul!`).
+#
+# The viscous operator `_apply_aL!(…, grid)` and the boundary fold `viscous_bc!`
+# both return *integrated* (finite-volume) quantities, so they are converted to
+# physical form by one `_mass_divide!` before the projection. The convective term
+# from `nonlinear!` is already physical and needs no conversion.
+
+"""
+    prediction_step!(sol::CNAB, ::IMAP, grid::StretchedGrid)
+
+Momentum prediction on a stretched grid:
+
+    r1 = (1/Δt) qⁿ + P[ M⁻¹(ν L_sym qⁿ + bc1) + N^AB2 ],    q* = Δt r1
+
+The projection is applied once to the whole bundle, as in the uniform method, and
+again the mass term stays outside it. The multiplier `P` discards is stashed in
+`sol.f_tilde` for [`recover_force!`](@ref).
+"""
+function prediction_step!(sol::CNAB{N,T}, ::IMAP, grid::StretchedGrid) where {N,T}
+    st = sol.state
+    dt = sol.dt
+    ν = one(T) / sol.prob.Re
+    β = sol.β
+    backend = get_backend(st.q[1])
+    cpl = sol.coupler.Binv
+    interior(i) = CartesianIndices(cell_axes(grid, Loc_u(i), ExcludeBoundary()))
+
+    _cycle!(st.nonlin)
+
+    # Vorticity ω = ∇×uⁿ for the rotational-form convection (stretched curl).
+    for i in eachindex(st.ω)
+        fill!(st.ω[i], 0)
+    end
+    rot!(grid_view(st.ω, grid, Loc_ω, ExcludeBoundary()), st.u_full, grid)
+
+    r1 = st.r1
+    q = st.q
+
+    # Viscous term, integrated. `:ab2` defers it to the history below, so r1
+    # starts empty there; `:euler` takes the whole νL_sym qⁿ now.
+    if cpl.viscous === :euler
+        _apply_aL!(r1, q, ν, grid)
+    else
+        for i in eachindex(r1)
+            r1i = r1[i]
+            @loop backend (I in interior(i)) r1i[I] = 0
+        end
+    end
+
+    # bc1, also integrated — added before the conversion to physical form. The
+    # coefficient is ν for the explicit variants exactly as for Crank-Nicolson,
+    # whose two halves sum to ν (steady boundary velocity).
+    r1_interior = map(a -> @view(a[CartesianIndices(Base.IdentityUnitRange.(_interior_range(a)))]), r1)
+    viscous_bc!(r1_interior, ν, background_velocity(sol.prob.u0, sol.t), grid)
+
+    _mass_divide!(r1, grid)          # integrated -> physical
+
+    nonlin_full = st.nonlin_count == length(st.nonlin)
+    if nonlin_full                                             # + Σ β[end-k] N^{n-k}
+        for i in eachindex(r1)
+            R = interior(i)
+            r1i = r1[i]
+            for k in eachindex(st.nonlin)
+                Nk, c = st.nonlin[k][i], β[end-k]
+                @loop backend (I in R) r1i[I] += c * Nk[I]
+            end
+        end
+    end
+
+    nonlinear!(st.nonlin[end], st.u_full, st.ω)
+    if cpl.viscous === :ab2
+        # Fold the (physical) viscous term into the newest history slot, so the
+        # AB2 weights advance it together with the convective term.
+        _apply_aL!(st.work.tmp, q, ν, grid)
+        _mass_divide!(st.work.tmp, grid)
+        for i in eachindex(st.nonlin[end])
+            Ni, ti = st.nonlin[end][i], st.work.tmp[i]
+            @loop backend (I in interior(i)) Ni[I] += ti[I]
+        end
+    end
+    cnew = nonlin_full ? β[end] : one(T)
+    for i in eachindex(r1)
+        r1i, Ni = r1[i], st.nonlin[end][i]
+        @loop backend (I in interior(i)) r1i[I] += cnew * Ni[I]
+    end
+
+    P_mul!(r1, cpl.proj)
+    sol.f_tilde .= cpl.proj.λ        # the qⁿ half of the boundary force
+
+    for i in eachindex(r1)           # + (1/Δt) qⁿ, outside the projection
+        r1i, qi = r1[i], q[i]
+        @loop backend (I in interior(i)) r1i[I] += qi[I] / dt
+    end
+
+    # q* = Bᴺ r1 with Bᴺ = Δt I in physical form — no series, no truncation.
+    for i in eachindex(st.q_star)
+        qsi, r1i = st.q_star[i], r1[i]
+        @loop backend (I in interior(i)) qsi[I] = dt * r1i[I]
+    end
+
+    st.nonlin_count = min(st.nonlin_count + 1, length(st.nonlin))
+    sol
+end
+
+"""
+    pressure_step!(sol::CNAB, ::IMAP, grid::StretchedGrid)
+
+Solve `Δt Gᵀ(P M⁻¹)G φ = Gᵀ q* - r2` with `r2 = bc2`, the stretched counterpart of
+the uniform [`pressure_step!`](@ref).
+"""
+function pressure_step!(sol::CNAB{N,T}, ::IMAP, grid::StretchedGrid) where {N,T}
+    st = sol.state
+    body = sol.prob.body
+    cpl = sol.coupler.Binv
+
+    update_body_points!(sol.points, body, sol.i, sol.t)
+    update_reg!(sol, body, eachindex(sol.points.x))
+    set_velocity_boundary!(st.ub, grid, background_velocity(sol.prob.u0, sol.t))
+    _update_outflow_stretched!(sol, grid)
+
+    GT_mul!(st.rhs_φ, st.q_star, grid)
+    continuity_bc!(st.rhs_φ, st.ub, grid)
+
+    cpl.solve(st.φ, st.rhs_φ, cpl.proj, st.work, IMAP(), grid; dt=sol.dt)
+    sol
+end
+
+"""
+    correction_step!(sol::CNAB, ::IMAP, grid::StretchedGrid)
+
+`q^{n+1} = q* - Δt P M⁻¹ G φ` — mass division first, projection second, as
+`B_mul!` requires. The discarded multiplier is the pressure part of the boundary
+force; see [`recover_force!`](@ref).
+"""
+function correction_step!(sol::CNAB{N,T}, ::IMAP, grid::StretchedGrid) where {N,T}
+    st = sol.state
+    dt = sol.dt
+    backend = get_backend(st.q[1])
+    cpl = sol.coupler.Binv
+
+    G_mul!(st.work.q, st.φ, grid)
+    _mass_divide!(st.work.q, grid)
+    P_mul!(st.work.q, cpl.proj)
+    sol.f_tilde .-= cpl.proj.λ
+
+    for i in eachindex(st.q)
+        R = CartesianIndices(cell_axes(grid, Loc_u(i), ExcludeBoundary()))
+        qi, qsi, yi = st.q[i], st.q_star[i], st.work.q[i]
+        @loop backend (I in R) qi[I] = qsi[I] - dt * yi[I]
+    end
+    sol
+end

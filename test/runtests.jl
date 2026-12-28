@@ -36,6 +36,9 @@ arrays = [Array]
             Tests.test_B
             Tests.test_P
             Tests.test_B_imap
+            Tests.test_B_imap_stretched
+            Tests.test_imap_solve_stretched
+            Tests.test_cnab_imap_stretched
             Tests.test_imap_setup
             Tests.test_cnab_imap
             Tests.test_imap_vs_ibpm

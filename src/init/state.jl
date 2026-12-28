@@ -217,15 +217,15 @@ formulation_state(backend, grid::AbstractGrid, ::IBPM, n_ib, n_step) =
 formulation_state(backend, grid::Grid, ::IMAP, n_ib, n_step) =
     IMAPState(backend, grid, n_ib, n_step)
 
-# Guard: IMAP is currently uniform-grid only. The stretched operators are
-# mass-weighted (`Bᴺ = Δt Σ (a M⁻¹ L_sym)ᵏ M⁻¹`), and the constraint projector
-# would have to be made orthogonal in the *mass* inner product to match — that is
-# a separate derivation, not a port, so it is deliberately not silently allowed.
+# A `StretchedGrid` uses the same state: the mass weighting lives in the operators
+# (`ops_imap.jl`) and the projector, not in what has to be stored.
+formulation_state(backend, grid::StretchedGrid, ::IMAP, n_ib, n_step) =
+    IMAPState(backend, grid, n_ib, n_step)
+
+# Guard: any other grid type is refused rather than silently mis-handled.
 formulation_state(backend, grid::AbstractGrid, ::IMAP, n_ib, n_step) = throw(
     ArgumentError(
-        "IMAP currently supports only a uniform Grid (got $(typeof(grid))). The " *
-        "mass-weighted manifold projection needed for a StretchedGrid is not " *
-        "implemented yet; use the IBPM formulation for stretched grids.",
+        "IMAP supports a uniform Grid or a StretchedGrid (got $(typeof(grid)))."
     ),
 )
 

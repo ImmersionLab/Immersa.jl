@@ -32,9 +32,26 @@ Shared haloed-field machinery is in `ops_common.jl`.
 """
     ManifoldProjection(backend, grid, reg, n_ib)
 
-Precomputed constraint projector `P = I - R(RᵀR)⁻¹Rᵀ` for the `IMAP`
-formulation, with `R = Eᵀ` the spreading operator and `Rᵀ = E` the
-interpolation to body points (see the notation note above).
+Precomputed constraint projector for the `IMAP` formulation,
+
+    P = I - M⁻¹ R (Rᵀ M⁻¹ R)⁻¹ Rᵀ,
+
+with `R = Eᵀ` the spreading operator and `Rᵀ = E` the interpolation to body
+points (see the notation note above), and `M` the diagonal mass (cell-volume)
+matrix. On a uniform `Grid` the mass is constant and drops out, leaving the
+familiar `P = I - R(RᵀR)⁻¹Rᵀ`; `_mass_divide!` is a no-op there, so one
+implementation serves both grids.
+
+The mass weighting is not cosmetic. On a stretched grid the finite-volume
+operators are symmetric in the *mass* inner product `⟨u,v⟩_M = uᵀMv`, not in
+`ℓ²`, and it is this form of `P` that is self-adjoint there (`MP = (MP)ᵀ`) while
+still satisfying `RᵀP = 0`. Note what it annihilates changes accordingly: `P`
+kills `range(M⁻¹R)`, not `range(R)`.
+
+!!! warning "Operator order"
+    `P M⁻¹` is symmetric; `M⁻¹ P` is not. Anywhere the two appear together — the
+    pressure operator `B = Gᵀ(P M⁻¹)G` in particular — the mass division must come
+    **first** and the projection second.
 
 `P` is never assembled. What *is* assembled is the small dense Gram matrix
 `RᵀR = E Eᵀ`, which is only `(N·n_b)` square — the same size regime as the
@@ -61,11 +78,12 @@ back-substitution per projection.
 - `λ`    : body-space scratch holding the constraint multiplier `(RᵀR)⁻¹Rᵀv`.
 - `q`    : haloed velocity scratch holding the correction `R λ`.
 """
-struct ManifoldProjection{C,R<:Reg,Vb,Q}
+struct ManifoldProjection{C,R<:Reg,Vb,Q,G<:AbstractGrid}
     chol::C
     reg::R
     λ::Vb
     q::Q
+    grid::G
 end
 
 function ManifoldProjection(backend, grid::AbstractGrid{N,T}, reg::Reg, n_ib) where {N,T}
@@ -74,13 +92,16 @@ function ManifoldProjection(backend, grid::AbstractGrid{N,T}, reg::Reg, n_ib) wh
     λ = KernelAbstractions.zeros(backend, SVector{N,T}, n_ib)
     q = Ainv_zeros(backend, grid)
 
-    # Column j of RᵀR is Rᵀ R eⱼ: spread the unit body vector, interpolate back.
+    # Column j of the Gram matrix is Rᵀ M⁻¹ R eⱼ: spread the unit body vector,
+    # divide by the mass, interpolate back. `_mass_divide!` is a no-op on a
+    # uniform grid, where this reduces to the plain `RᵀR`.
     e = KernelAbstractions.zeros(backend, T, n)
     let eb = reinterpret(SVector{N,T}, e)
         for j in 1:n
             @. e = ifelse((1:n) == j, 1, 0)
             regularize!(q, reg, eb)          # q = R eⱼ
-            interpolate_body!(λ, reg, q)     # λ = Rᵀ R eⱼ
+            _mass_divide!(q, grid)           # q = M⁻¹ R eⱼ
+            interpolate_body!(λ, reg, q)     # λ = Rᵀ M⁻¹ R eⱼ
             @view(gram[:, j]) .= reinterpret(T, λ)
         end
     end
@@ -91,7 +112,7 @@ function ManifoldProjection(backend, grid::AbstractGrid{N,T}, reg::Reg, n_ib) wh
         err isa PosDefException || rethrow()
         throw(
             ArgumentError(
-                "the IMAP Gram matrix RᵀR = E Eᵀ is not positive definite, so the " *
+                "the IMAP Gram matrix Rᵀ M⁻¹ R is not positive definite, so the " *
                 "constraint Rᵀu = 0 is degenerate. This means the body points are not " *
                 "independently resolvable by the grid — usually because Δs ≪ Δx, so " *
                 "neighbouring points share a delta-function stencil. Coarsen the body " *
@@ -100,7 +121,7 @@ function ManifoldProjection(backend, grid::AbstractGrid{N,T}, reg::Reg, n_ib) wh
         )
     end
 
-    ManifoldProjection(chol, reg, λ, q)
+    ManifoldProjection(chol, reg, λ, q, grid)
 end
 
 """
@@ -152,8 +173,9 @@ may read it (it is overwritten by the next projection), which is how
 The projected field `v`.
 """
 function P_mul!(v, P::ManifoldProjection)
-    constraint_multiplier!(P.λ, P, v)               # λ = (RᵀR)⁻¹ Rᵀ v
+    constraint_multiplier!(P.λ, P, v)               # λ = (Rᵀ M⁻¹ R)⁻¹ Rᵀ v
     regularize!(P.q, P.reg, P.λ)                    # q = R λ   (also zeroes the halo)
+    _mass_divide!(P.q, P.grid)                      # q = M⁻¹ R λ   (no-op if uniform)
 
     for i in eachindex(v)
         vi, qi = v[i], P.q[i]
@@ -370,5 +392,93 @@ function B_mul!(φ_out, φ, proj, work, ::IMAP; h, a, dt, n_taylor, symmetric=tr
     P_mul!(work.q, proj)                                        # q = P G φ
     Ainv_IMAP!(work.y, work.q, work.term, work.tmp, proj; a, dt, n_taylor, h, symmetric)
     GT_mul!(φ_out, work.y; h)                                   # out = Gᵀ Bᴺ P G φ
+    φ_out
+end
+
+# ===========================================================================
+# Manifold-projection (IMAP) assembly — StretchedGrid methods
+# ===========================================================================
+#
+# Parallel to the uniform methods above, but mass-weighted. Two things differ,
+# and both follow from the viscous term being treated *explicitly* on a stretched
+# grid (see the `viscous` field of `IMAPCoupling`):
+#
+#   * `A = (1/Δt)M` exactly, so `Bᴺ = Δt M⁻¹` — there is no Neumann series here,
+#     and hence no `a`, `n_taylor` or `symmetric` to pass. That is why these
+#     methods take only `dt`.
+#   * The composition is `Gᵀ(P M⁻¹)G`: mass division first, projection second.
+#     In general `P M⁻¹` is symmetric while `M⁻¹ P` is not, so this order is the
+#     correct one — though see the note on `B_mul!` for why the distinction does
+#     not currently bite.
+#
+# What the mass weighting does change is large: the `M⁻¹` in the middle acts on
+# the whole field, where the cell volume varies by ~80x across a Case-A mesh, and
+# it alters `B` by more than an order of magnitude. It is the projector that
+# reduces to its uniform form here, not the operator around it.
+
+"""
+    G_mul!(q, φ, grid::StretchedGrid)
+
+`StretchedGrid` method of the `IMAP` coupling operator: `q = G φ` with the
+mass-weighted gradient. As in the uniform method, `q` is zeroed first — including
+its halo — since no spreading operator does it here.
+"""
+function G_mul!(q, φ, grid::StretchedGrid)
+    for i in eachindex(q)
+        qᵢ = q[i]
+        backend = get_backend(qᵢ)
+        fill!(qᵢ, 0)
+        R = CartesianIndices(_interior_range(qᵢ))
+        @loop backend (I in R) qᵢ[I] = gradient(i, φ, I, grid)
+    end
+    q
+end
+
+"""
+    GT_mul!(φ, q, grid::StretchedGrid)
+
+`StretchedGrid` method of the transpose coupling operator: `Gᵀq = -D q` with the
+mass-weighted divergence, for which `D = -Gᵀ` holds exactly as on a uniform grid.
+"""
+function GT_mul!(φ, q, grid::StretchedGrid)
+    divergence!(φ, q, grid)
+    backend = get_backend(φ)
+    @loop backend (I in CartesianIndices(φ)) φ[I] = -φ[I]
+    φ
+end
+
+"""
+    B_mul!(φ_out, φ, proj, work, ::IMAP, grid::StretchedGrid; dt)
+
+`StretchedGrid` method of the `IMAP` pressure-solve left-hand side:
+
+    B φ = Δt · Gᵀ (P M⁻¹) G φ = Δt · (P G)ᵀ M⁻¹ (P G) φ
+
+Symmetric positive semi-definite, and provably so: with
+`P = I - M⁻¹R(RᵀM⁻¹R)⁻¹Rᵀ`,
+
+    P M⁻¹ = M⁻¹ - M⁻¹R(RᵀM⁻¹R)⁻¹RᵀM⁻¹ = M^{-1/2}(I - Π)M^{-1/2},
+
+a congruence of the orthogonal projector `Π` onto `range(M^{-1/2}R)`. So `B` is a
+congruence of a projector: symmetric, positive semi-definite, and solvable by
+pinned CG exactly as in the uniform case. No Neumann series is involved, so —
+unlike the uniform operator — this one carries no truncation error at all.
+
+!!! note "Order, and why it does not currently bite"
+    `P M⁻¹` is symmetric and `M⁻¹ P` is not *in general*, so the mass division is
+    written first. But for a body confined to the uniform core — which IMAP
+    requires — the two coincide **exactly** (measured: they agree to `2e-16`, and
+    both are symmetric to `1e-15`). `R` and `Rᵀ` are supported only where `M = 1`,
+    so the mass commutes straight past them, exactly as it makes the Gram matrix
+    reduce to its uniform form. The ordering here is therefore insurance: correct
+    in general, and it stays correct if the uniform-core assumption is relaxed.
+"""
+function B_mul!(φ_out, φ, proj, work, ::IMAP, grid::StretchedGrid; dt)
+    G_mul!(work.q, φ, grid)                 # q = G φ
+    _mass_divide!(work.q, grid)             # q = M⁻¹ G φ      ← mass first,
+    P_mul!(work.q, proj)                    # q = P M⁻¹ G φ    ← projection second
+    GT_mul!(φ_out, work.q, grid)            # out = Gᵀ P M⁻¹ G φ
+    backend = get_backend(φ_out)
+    @loop backend (I in CartesianIndices(φ_out)) φ_out[I] *= dt
     φ_out
 end
