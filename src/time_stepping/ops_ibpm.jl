@@ -196,17 +196,6 @@ end
 # `StretchedGrid` (via the stretched IBPM stepping in `cnab_ibpm.jl`). The key
 # difference is the mass matrix `M`: `Bᴺ = Δt Σₖ (a M⁻¹ L_sym)ᵏ M⁻¹`.
 
-# y = M⁻¹ x  (elementwise divide by the diagonal mass over the interior).
-function _mass_inv!(y, x, grid::StretchedGrid)
-    for i in eachindex(y)
-        yi, xi = y[i], x[i]
-        backend = get_backend(yi)
-        R = CartesianIndices(_interior_range(yi))
-        @loop backend (I in R) yi[I] = xi[I] / mass(grid, i, I)
-    end
-    y
-end
-
 # dest = a · L_sym · src  (symmetric FV Laplacian; no M⁻¹ — that is applied
 # separately inside `Ainv!`). Used both for `r1` and for the `Bᴺ` iteration.
 function _apply_aL!(dest, src, a, grid::StretchedGrid)

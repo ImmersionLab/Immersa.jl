@@ -91,6 +91,28 @@ function _apply_aL!(dest, src, a, h)
     dest
 end
 
+# y = M⁻¹ x  (elementwise divide by the diagonal mass over the interior).
+# Shared: the `IBPM` stretched operators use it, and so does the mass-weighted
+# `IMAP` projector.
+function _mass_inv!(y, x, grid::StretchedGrid)
+    for i in eachindex(y)
+        yi, xi = y[i], x[i]
+        backend = get_backend(yi)
+        R = CartesianIndices(_interior_range(yi))
+        @loop backend (I in R) yi[I] = xi[I] / mass(grid, i, I)
+    end
+    y
+end
+
+"""
+    _mass_divide!(q, grid)
+
+Apply `M⁻¹` to a haloed field in place, dispatching on the grid so callers need
+no branch: a no-op on a uniform `Grid`, where the mass matrix is the identity.
+"""
+_mass_divide!(q, ::Grid) = q
+_mass_divide!(q, grid::StretchedGrid) = _mass_inv!(q, q, grid)
+
 """
     B_work(backend, grid)
 

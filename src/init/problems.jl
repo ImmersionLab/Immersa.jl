@@ -416,6 +416,22 @@ They are grouped here because both are geometry-dependent and must be built
 after the regularization weights exist — the same reason `FastIBPM` builds its
 precomputed inverse in [`initial_sol`](@ref) rather than in the state.
 
+The fourth field, `viscous`, selects how the viscous term is discretized:
+
+- `:cn` (default) — Crank-Nicolson, the `A = (1/Δt)I - ½PL` of the notes, inverted
+  by the truncated series `Bᴺ` and therefore carrying its truncation error.
+- `:euler` / `:ab2` — the whole viscous term explicit, at first order (forward
+  Euler) or second (folded into the Adams-Bashforth history beside the convective
+  term). Then `A = (1/Δt)I` *exactly*, so `Bᴺ = Δt I`: no series, no truncation,
+  and a pressure operator that is trivially symmetric. On a stretched grid this is
+  what makes `B = Δt Gᵀ(P M⁻¹)G` — note the mass division must come **before** the
+  projection, since `P M⁻¹` is symmetric and `M⁻¹P` is not.
+
+  The price is a step-size limit: explicit diffusion is stable only for
+  `νΔt/Δx² < 1/(2N)` (forward Euler) or `< 1/(4N)` (AB2). The first coincides
+  exactly with the convergence bound of the `:cn` series, so `:euler` should cost
+  little; `:ab2` costs a factor of two but keeps second-order accuracy.
+
 The third field, `symmetric`, selects the projected viscous series (see
 `Ainv_IMAP!`): `true` (default) uses `Σ(a P L P)ᵏ`, making the pressure operator
 SPD and the solve a CG; `false` uses the literal `Σ(a P L)ᵏ`, which is
@@ -461,6 +477,7 @@ struct IMAPCoupling{P,S}
     proj::P
     solve::S
     symmetric::Bool
+    viscous::Symbol
 end
 
 """
@@ -479,13 +496,28 @@ see [`IMAPCoupling`](@ref). Leave it at `true` unless comparing the two.
 """
 function coupling_Binv(
     sol0::CNAB{N,T}, body::AbstractBody, ::IMAP;
-    precond=:auto, symmetric=true,
+    precond=:auto, symmetric=true, viscous=:auto,
 ) where {N,T}
+    stretched = sol0.prob.grid isa StretchedGrid
+    # `:auto` follows the grid. A stretched grid needs an explicit viscous term:
+    # its `A = (1/Δt)M - ½L_sym` has no cheap composable inverse, and treating the
+    # term explicitly makes `Bᴺ = Δt M⁻¹` exact. `:euler` is the default there —
+    # the immersed-boundary operators already limit the scheme to first order in
+    # space, and Δt is viscous-limited, so second-order-in-time viscous would buy
+    # accuracy the spatial discretization discards.
+    viscous === :auto && (viscous = stretched ? :euler : :cn)
+    viscous in (:cn, :euler, :ab2) || throw(ArgumentError(
+        "IMAP `viscous` must be :cn, :euler, :ab2 or :auto (got :$viscous)"))
+    (stretched && viscous === :cn) && throw(ArgumentError(
+        "IMAP on a StretchedGrid requires an explicit viscous term (:euler or " *
+        ":ab2). The implicit `:cn` variant would need an inverse of " *
+        "(1/Δt)M - ½L_sym, which is not implemented."))
     proj = ManifoldProjection(
         get_backend(sol0.f_tilde), sol0.prob.grid, sol0.reg, point_count(body)
     )
     IMAPCoupling(
-        proj, CNAB_Binv_Iterative{T}(; precond=_build_precond(precond, sol0)), symmetric
+        proj, CNAB_Binv_Iterative{T}(; precond=_build_precond_imap(precond, sol0)),
+        symmetric, viscous,
     )
 end
 """
@@ -836,6 +868,54 @@ function (op::CNAB_Binv_Iterative{T})(
     else
         bicgstabl!(x, Bmap, b; abstol=op.abstol, reltol=op.reltol)
     end
+
+    vec(no_offset_view(φ)) .= x
+    φ
+end
+
+"""
+    (op::CNAB_Binv_Iterative)(φ, rhs_φ, proj, work, ::IMAP, grid::StretchedGrid; dt)
+
+`StretchedGrid` method of the `IMAP` pressure solve: pinned CG on
+
+    B φ = rhs_φ,    B = Δt · Gᵀ (P M⁻¹) G
+
+Identical in structure to the uniform `IMAP` method, with two simplifications.
+There is no `a`, `n_taylor` or `symmetric` to pass, because the stretched path
+treats the viscous term explicitly and `Bᴺ = Δt M⁻¹` exactly — the operator is
+symmetric positive semi-definite by construction rather than by argument, so CG
+needs no justification here. And the preconditioner is the pressure diagonal
+alone ([`jacobi_preconditioner_imap`](@ref)): with no boundary force among the
+unknowns there is no coupling block to precondition. That matters on a stretched
+grid, where the mass matrix spans two orders of magnitude and ill-conditions `B`.
+"""
+function (op::CNAB_Binv_Iterative{T})(
+    φ, rhs_φ, proj, work, form::IMAP, grid::StretchedGrid; dt
+) where {T}
+    np = length(no_offset_view(φ))
+    pin = op.pin
+
+    φi, φo = similar(φ), similar(φ)
+
+    Bmap = LinearMap(np; ismutating=true) do y, x
+        vec(no_offset_view(φi)) .= x
+        no_offset_view(φi)[pin] = 0                  # project the pinned DOF out
+        B_mul!(φo, φi, proj, work, form, grid; dt)
+        y .= vec(no_offset_view(φo))
+        y[pin] = x[pin]                              # identity row/col on the pin
+        y
+    end
+
+    b = zeros(T, np)
+    b .= vec(no_offset_view(rhs_φ))
+    b[pin] = 0
+
+    x = zeros(T, np)                                 # warm start from the previous φ
+    x .= vec(no_offset_view(φ))
+    x[pin] = 0
+
+    cg!(x, Bmap, b; abstol=op.abstol, reltol=op.reltol, maxiter=op.maxiter,
+        Pl=preconditioner_Pl(op.precond))
 
     vec(no_offset_view(φ)) .= x
     φ

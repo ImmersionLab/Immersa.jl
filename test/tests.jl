@@ -866,7 +866,7 @@ function test_B(array, ::Val{3})
     nothing
 end
 
-function test_P(array, grid::Grid{N}, xb) where {N}
+function test_P(array, grid::AbstractGrid{N}, xb) where {N}
     backend = _backend(array)
     T = Float64
     nb = length(xb)
@@ -898,7 +898,13 @@ function test_P(array, grid::Grid{N}, xb) where {N}
         end
         out
     end
-    ip(x, y) = sum(i -> sum(no_offset_view(x[i]) .* no_offset_view(y[i])), eachindex(x))
+    # Mass-weighted inner product. `P` is self-adjoint in this one, which on a
+    # uniform grid (M = I) reduces to the plain ℓ² product.
+    massof(i, I) = grid isa StretchedGrid ? Immersa.mass(grid, i, I) : one(T)
+    ip(x, y) = sum(eachindex(x)) do i
+        xi, yi = x[i], y[i]
+        sum(xi[I] * massof(i, I) * yi[I] for I in interior(xi))
+    end
     nrm(x) = sqrt(ip(x, x))
     body_zeros() = KernelAbstractions.zeros(backend, SVector{N,T}, nb)
 
@@ -924,21 +930,24 @@ function test_P(array, grid::Grid{N}, xb) where {N}
         @test maximum(norm, Array(EPv)) < 1e-10 * maximum(norm, Array(Ev))
     end
 
-    # 3. P annihilates range(R): P R f = R f - R(RᵀR)⁻¹(RᵀR) f = 0 for any body
-    #    vector f. This is the check that actually exercises the Gram matrix and
-    #    its factorization — a wrong RᵀR fails here but can still pass (1) and (2).
+    # 3. P annihilates range(M⁻¹R): P M⁻¹R f = M⁻¹R f - M⁻¹R(RᵀM⁻¹R)⁻¹(RᵀM⁻¹R) f
+    #    = 0 for any body vector f. This is the check that actually exercises the
+    #    Gram matrix and its factorization — a wrong Gram fails here but can still
+    #    pass (1) and (2). On a uniform grid the mass divide is a no-op and this
+    #    is the plain `P R f = 0`.
     let f = (array ∘ map)(k -> SVector(ntuple(i -> cos(0.9 * (k + i)), N)), 1:nb),
         Rf = Immersa.Ainv_zeros(backend, grid)
 
         Immersa.regularize!(Rf, reg, f)
+        Immersa._mass_divide!(Rf, grid)
         scale = nrm(Rf)
         Immersa.P_mul!(Rf, proj)
         @test nrm(Rf) < 1e-10 * scale
     end
 
-    # 4. Symmetry ⟨Pv, w⟩ == ⟨v, Pw⟩ — P is an *orthogonal* projector (it relies
-    #    on E and Eᵀ being exact ℓ² adjoints, as `test_Q` checks). This is what
-    #    makes the symmetrized IMAP operator Gᵀ(Σ(a·PLP)ᵏ)G symmetric.
+    # 4. Symmetry ⟨Pv, w⟩_M == ⟨v, Pw⟩_M — P is an orthogonal projector in the
+    #    mass inner product (it relies on E and Eᵀ being exact ℓ² adjoints, as
+    #    `test_Q` checks). This is what makes the IMAP pressure operator symmetric.
     let w = field(0.3), Pw = copyfield(w)
         @test !isapprox(ip(w, w), ip(v, v))   # guard: the two fields are distinct
         Immersa.P_mul!(Pw, proj)
@@ -955,13 +964,35 @@ function test_P(array, grid::Grid{N}, xb) where {N}
 end
 
 function test_P(array, ::Val{2})
-    let grid = Grid(; h=0.05, n=(40, 40), x0=(-1.0, -1.0), levels=1),
-        nb = 20,
-        xb = (array ∘ map)(range(0, 2π, nb + 1)[1:(end-1)]) do t
-            SVector(0.5cos(t), 0.5sin(t))
-        end
+    backend = _backend(array)
+    T = Float64
+    nb = 20
+    xb = (array ∘ map)(range(0, 2π, nb + 1)[1:(end-1)]) do t
+        SVector(0.5cos(t), 0.5sin(t))
+    end
+    ugrid = Grid(; h=0.05, n=(40, 40), x0=(-1.0, -1.0), levels=1)
+    sgrid = StretchedGrid(;
+        dx_min=0.05, core=[-0.8 0.8; -0.8 0.8], growth=1.2, extent=[-3.0 3.0; -3.0 3.0]
+    )
 
-        test_P(array, grid, xb)
+    test_P(array, ugrid, xb)
+    # Every property must hold on a stretched grid too, where the projector is
+    # mass-weighted. The body sits inside the uniform core, as IMAP requires.
+    test_P(array, sgrid, xb)
+
+    # ...and there it must reduce *exactly* to the uniform projector. The mass is
+    # identically 1 in the uniform core, so a body confined there sees no mass
+    # variation at all and the weighting cancels. That reduction is the invariant
+    # worth pinning, because it fails if the mass division is applied to the Gram
+    # but not to the apply (or vice versa) — that would leave a cell-volume factor
+    # behind. The weighting earns its keep elsewhere: in `B = Gᵀ(P M⁻¹)G`, where
+    # `M⁻¹` acts on the whole field, which varies ~80x across this grid.
+    let mk = g -> begin
+            reg = Immersa.Reg(backend, T, Immersa.DeltaYang3S(), nb, Val(2))
+            Immersa.update_weights!(reg, g, xb, eachindex(xb))
+            Immersa.ManifoldProjection(backend, g, reg, nb)
+        end
+        @test Matrix(mk(sgrid).chol) ≈ Matrix(mk(ugrid).chol)
     end
     nothing
 end
@@ -1234,6 +1265,187 @@ function test_B_imap(array, ::Val{3})
     nothing
 end
 
+function test_B_imap_stretched(array, ::Val{2}; dt=0.005)
+    backend = _backend(array)
+    T = Float64
+    grid = StretchedGrid(;
+        dx_min=0.05, core=[-0.8 0.8; -0.8 0.8], growth=1.2, extent=[-3.0 3.0; -3.0 3.0]
+    )
+    nb = 20
+    xb = (array ∘ map)(range(0, 2π, nb + 1)[1:(end-1)]) do t
+        SVector(0.5cos(t), 0.5sin(t))
+    end
+    reg = Immersa.Reg(backend, T, Immersa.DeltaYang3S(), nb, Val(2))
+    Immersa.update_weights!(reg, grid, xb, eachindex(xb))
+    proj = Immersa.ManifoldProjection(backend, grid, reg, nb)
+    work = Immersa.B_work(backend, grid)
+    form = Immersa.IMAP()
+
+    ip(x, y) = sum(no_offset_view(x) .* no_offset_view(y))
+    function mkφ(c)
+        p = grid_zeros(backend, grid, Loc_p())
+        @loop backend (I in CartesianIndices(p)) p[I] = sin(c * sum(Tuple(I)))
+        p
+    end
+    function applyB(p)
+        po = grid_zeros(backend, grid, Loc_p())
+        Immersa.B_mul!(po, p, proj, work, form, grid; dt)
+        po
+    end
+    φ = mkφ(0.4)
+    ψ = mkφ(0.9)
+
+    # 1. Symmetry — with no Neumann series involved this is exact rather than
+    #    approximate: B = Δt(PG)ᵀM⁻¹(PG) is a congruence of a projector.
+    @test abs(ip(applyB(φ), ψ) - ip(φ, applyB(ψ))) < 1e-12 * abs(ip(applyB(φ), ψ))
+
+    # 2. Constant pressure is in the null space, hence the pinned DOF in the solve.
+    let pc = grid_zeros(backend, grid, Loc_p())
+        @loop backend (I in CartesianIndices(pc)) pc[I] = 1
+        Bc = applyB(pc)
+        @test ip(Bc, Bc) ≈ 0 atol = 1e-18
+    end
+
+    # 3. Positive definite off that null space.
+    @test ip(applyB(φ), φ) > 0
+
+    # 4. The mass weighting is not vestigial: dropping the M⁻¹ changes B by orders
+    #    of magnitude, because it acts on the whole field where the cell volume
+    #    varies ~80x. (Contrast the projector itself, which *does* reduce to its
+    #    uniform form — see `test_P`.)
+    let nomass = grid_zeros(backend, grid, Loc_p())
+        Immersa.G_mul!(work.q, φ, grid)
+        Immersa.P_mul!(work.q, proj)
+        Immersa.GT_mul!(nomass, work.q, grid)
+        @loop backend (I in CartesianIndices(nomass)) nomass[I] *= dt
+        B = applyB(φ)
+        @test maximum(abs, no_offset_view(B) .- no_offset_view(nomass)) >
+              maximum(abs, no_offset_view(B))
+    end
+
+    # 5. `P M⁻¹` and `M⁻¹ P` coincide for a body in the uniform core, where the
+    #    mass commutes past R and Rᵀ. Pinning the reduction: if this ever starts
+    #    failing, the core assumption has been relaxed and the ordering in
+    #    `B_mul!` has become load-bearing rather than insurance.
+    let reversed = grid_zeros(backend, grid, Loc_p())
+        Immersa.G_mul!(work.q, φ, grid)
+        Immersa.P_mul!(work.q, proj)
+        Immersa._mass_divide!(work.q, grid)
+        Immersa.GT_mul!(reversed, work.q, grid)
+        @loop backend (I in CartesianIndices(reversed)) reversed[I] *= dt
+        @test no_offset_view(applyB(φ)) ≈ no_offset_view(reversed)
+    end
+
+    nothing
+end
+
+test_B_imap_stretched(array, ::Val{3}) = nothing   # 2D first, per the plan
+
+function test_cnab_imap_stretched(array, ::Val{2}; Re=40.0, dt=0.01, nsteps=12)
+    backend = _backend(array)
+    T = Float64
+    grid = StretchedGrid(;
+        dx_min=0.05, core=[-0.8 0.8; -0.8 0.8], growth=1.3, extent=[-3.0 3.0; -3.0 3.0]
+    )
+    nb = 40                                     # even ⇒ body symmetric about y = 0
+    xb = (array ∘ map)(range(0, 2π, nb + 1)[1:(end-1)]) do t
+        SVector(0.5cos(t), 0.5sin(t))
+    end
+    body = StaticBody(xb, fill(2π * 0.5 / nb, nb))
+    prob = IBProblem(grid, body, T(Re), UniformFlow(t -> SVector{2,T}(1, 0)), IMAP())
+    sol = CNAB(prob; dt, backend, delta=Immersa.DeltaYang3S())
+
+    function divnorm(sol)
+        d = grid_zeros(backend, grid, Loc_p())
+        Immersa.divergence!(d, sol.state.u_full, grid)
+        maximum(abs, no_offset_view(d))
+    end
+
+    # The viscous number must sit inside the explicit-Euler stability limit
+    # 1/(2N) = 0.25, or this test is measuring a blow-up rather than the scheme.
+    @test (1 / Re) * dt / 0.05^2 < 0.25
+
+    @test noslip_residual(sol) < 1e-12          # projected initial condition
+
+    worst = 0.0
+    for _ in 1:nsteps
+        step!(sol)
+        worst = max(worst, noslip_residual(sol))
+    end
+
+    # No-slip is conserved on a stretched grid exactly as on a uniform one — the
+    # mass weighting changes the operators, not the constraint.
+    @test worst < 1e-10
+    @test divnorm(sol) < 1e-4
+
+    # The recovered force is finite, drag-positive and lift-free by symmetry. On
+    # the explicit path it costs nothing: both multipliers are stashed by the
+    # projections in the prediction and correction steps.
+    f = surface_force_sum(sol)
+    @test all(isfinite, f)
+    @test f[1] > 0
+    @test abs(f[2]) < 1e-3 * abs(f[1])
+
+    # The flow is developing — a frozen solver would satisfy everything above.
+    @test maximum(abs, no_offset_view(sol.state.φ)) > 0
+
+    nothing
+end
+
+test_cnab_imap_stretched(array, ::Val{3}) = nothing   # 2D first, per the plan
+
+function test_imap_solve_stretched(array, ::Val{2}; dt=0.005)
+    backend = _backend(array)
+    T = Float64
+    grid = StretchedGrid(;
+        dx_min=0.05, core=[-0.8 0.8; -0.8 0.8], growth=1.2, extent=[-3.0 3.0; -3.0 3.0]
+    )
+    nb = 20
+    xb = (array ∘ map)(range(0, 2π, nb + 1)[1:(end-1)]) do t
+        SVector(0.5cos(t), 0.5sin(t))
+    end
+    body = StaticBody(xb, fill(2π * 0.5 / nb, nb))
+    prob = IBProblem(grid, body, T(40), UniformFlow(t -> SVector{2,T}(1, 0)), IMAP())
+    sol = CNAB(prob; dt, backend, delta=Immersa.DeltaYang3S())
+
+    # 1. The grid picks the scheme: a stretched grid needs an explicit viscous
+    #    term (its A has no cheap composable inverse), and gets the Jacobi
+    #    preconditioner, since the mass matrix spans two orders of magnitude.
+    @test sol.coupler.Binv.viscous === :euler
+    @test sol.coupler.Binv.solve.precond isa Immersa.JacobiPreconditioner
+    @test noslip_residual(sol) < 1e-12
+
+    # 2. ...and the implicit variant is refused rather than silently approximated.
+    @test_throws ArgumentError CNAB(
+        prob; dt, backend, delta=Immersa.DeltaYang3S(), formulation_args=(; viscous=:cn)
+    )
+
+    # 3. The solve inverts B: recover a known pressure from rhs = B φ_true, with
+    #    and without the preconditioner (which must change the cost, not the
+    #    answer — measured at 350 vs 535 matvecs).
+    proj = sol.coupler.Binv.proj
+    work = sol.state.work
+    pin = 1
+    φ_true = grid_zeros(backend, grid, Loc_p())
+    @loop backend (I in CartesianIndices(φ_true)) φ_true[I] = sin(0.6 * sum(Tuple(I)))
+    no_offset_view(φ_true)[pin] = 0
+    rhs = grid_zeros(backend, grid, Loc_p())
+    Immersa.B_mul!(rhs, φ_true, proj, work, IMAP(), grid; dt)
+
+    for pc in (Immersa.NoPreconditioner(), sol.coupler.Binv.solve.precond)
+        Binv = Immersa.CNAB_Binv_Iterative{T}(;
+            abstol=1e-10, reltol=0.0, pin, maxiter=20000, precond=pc
+        )
+        φ = grid_zeros(backend, grid, Loc_p())
+        Binv(φ, rhs, proj, work, IMAP(), grid; dt)
+        @test no_offset_view(φ) ≈ no_offset_view(φ_true) rtol = 1e-6
+    end
+
+    nothing
+end
+
+test_imap_solve_stretched(array, ::Val{3}) = nothing   # 2D first, per the plan
+
 function test_imap_setup(array, grid::Grid{N}, xb, ds) where {N}
     backend = _backend(array)
     T = Float64
@@ -1313,8 +1525,9 @@ function test_imap_setup(array, ::Val{2})
 
         test_imap_setup(array, grid, xb, ds)
 
-        # A StretchedGrid must be refused outright rather than silently running
-        # with a projection that is not orthogonal in the mass inner product.
+        # A StretchedGrid is now supported (with a mass-weighted projector and an
+        # explicit viscous term); see `test_imap_solve_stretched` for that path.
+        # What must still be refused is a grid type with no IMAP operators at all.
         let sgrid = StretchedGrid(;
                 dx_min=0.05,
                 core=[fill(-0.8, 2) fill(0.8, 2)],
@@ -1325,7 +1538,7 @@ function test_imap_setup(array, ::Val{2})
                 sgrid, StaticBody(xb, ds), 100.0, UniformFlow(t -> SVector(1.0, 0.0)), IMAP()
             )
 
-            @test_throws ArgumentError CNAB(sprob; dt=0.002)
+            @test CNAB(sprob; dt=0.002).state isa Immersa.IMAPState
         end
     end
     nothing

@@ -82,6 +82,80 @@ function _build_precond(spec::Symbol, sol0)
 end
 
 """
+    _jacobi_pressure_diag(sol)
+
+Diagonal of the pressure block `Δt·GᵀM⁻¹G`, ordered like `vec(no_offset_view(φ))`:
+
+    d_φ[I] = Δt · Σᵢ wᵢ(I)² (1/Mᵢ(I) + 1/Mᵢ(I+δᵢ))
+
+with `wᵢ = _gweight` and `Mᵢ = mass` (uniform-core check: `wᵢ = 1/h`, `M = 1`
+gives `2N·Δt/h²`). Shared by both primitive formulations: it is the whole of the
+`IMAP` preconditioner, and the pressure block of the `IBPM` one.
+"""
+function _jacobi_pressure_diag(sol)
+    grid = sol.prob.grid
+    dt = sol.dt
+    N = length(eltype(sol.f_tilde))
+    T = eltype(eltype(sol.f_tilde))
+    φtmp = grid_zeros(get_backend(sol.state.φ), grid, Loc_p())
+    for I in CartesianIndices(φtmp)
+        δ = axisunit(I)
+        s = zero(T)
+        for i in 1:N
+            w = _gweight(grid, i, I)
+            s += w^2 * (1 / mass(grid, i, I) + 1 / mass(grid, i, I + δ(i)))
+        end
+        φtmp[I] = dt * s
+    end
+    collect(vec(no_offset_view(φtmp)))
+end
+
+"""
+    jacobi_preconditioner_imap(sol; pin=1)
+
+Jacobi preconditioner for the `IMAP` pressure system `B = Δt·Gᵀ(P M⁻¹)G`.
+
+Unlike the `IBPM` version this is the pressure diagonal and nothing else: IMAP
+does not solve for an immersed-boundary force, so there is no coupling block and
+no body-sized part of the operator to precondition — the system is a pressure
+Poisson problem and the preconditioner is simply its diagonal.
+
+The projector `P` is ignored. It is a rank-`N·n_b` correction supported in a thin
+band around the body, so it perturbs few diagonal entries; a preconditioner need
+not be exact, and leaving it out keeps the build `O(cells)`.
+"""
+function jacobi_preconditioner_imap(sol; pin=1)
+    T = eltype(eltype(sol.f_tilde))
+    d = _jacobi_pressure_diag(sol)
+    d[pin] = one(T)                       # pinned pressure DOF: identity row
+    @. d = ifelse(iszero(d), one(T), d)
+    JacobiPreconditioner(Diagonal(d))
+end
+
+"""
+    _build_precond_imap(spec, sol0)
+
+`IMAP` counterpart of [`_build_precond`](@ref), resolving the `precond` option
+against [`jacobi_preconditioner_imap`](@ref). Same spellings: `:auto` (Jacobi on a
+stretched grid, identity otherwise), `:none`, `:jacobi`, or an instance.
+"""
+_build_precond_imap(spec::AbstractPreconditioner, sol0) = spec
+function _build_precond_imap(spec::Symbol, sol0)
+    if spec === :auto
+        sol0.prob.grid isa StretchedGrid ? jacobi_preconditioner_imap(sol0) :
+        NoPreconditioner()
+    elseif spec === :none
+        NoPreconditioner()
+    elseif spec === :jacobi
+        jacobi_preconditioner_imap(sol0)
+    else
+        throw(ArgumentError(
+            "unknown preconditioner spec :$spec (use :auto, :none, :jacobi, or an " *
+            "AbstractPreconditioner instance)",
+        ))
+    end
+end
+"""
     jacobi_preconditioner(sol; pin=1)
 
 Build the diagonal (Jacobi) preconditioner for the primitive-variable modified
@@ -100,25 +174,14 @@ that carries the mass-matrix conditioning we are cancelling:
 The pinned pressure DOF gets diagonal `1` (it is an identity row in the solved
 operator). Built once at setup and reused every step.
 """
+
 function jacobi_preconditioner(sol; pin=1)
-    grid = sol.prob.grid
     dt = sol.dt
     reg = sol.reg
     N = length(eltype(sol.f_tilde))
     T = eltype(eltype(sol.f_tilde))
 
-    # --- pressure block, ordered like vec(no_offset_view(φ)) ---
-    φtmp = grid_zeros(get_backend(sol.state.φ), grid, Loc_p())
-    for I in CartesianIndices(φtmp)
-        δ = axisunit(I)
-        s = zero(T)
-        for i in 1:N
-            w = _gweight(grid, i, I)
-            s += w^2 * (1 / mass(grid, i, I) + 1 / mass(grid, i, I + δ(i)))
-        end
-        φtmp[I] = dt * s
-    end
-    dφ = collect(vec(no_offset_view(φtmp)))
+    dφ = _jacobi_pressure_diag(sol)
 
     # --- force block, ordered like reinterpret(T, f̃) = [f₁ₓ,f₁ᵧ,f₂ₓ,f₂ᵧ,…] ---
     n_ib = length(sol.f_tilde)
