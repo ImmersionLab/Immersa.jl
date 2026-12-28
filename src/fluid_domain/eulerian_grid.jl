@@ -306,23 +306,23 @@ struct ExcludeBoundary end
 # Index / axes helpers
 # ---------------------------------------------------------------------------
 
+# TODO: ::Val{N} is a dispatch-only argument (N is used via `where`, not the value).
+# Consider whether this is the right pattern or if N should be passed differently.
 """
     edge_axes(::Val{N}, loc::Type{<:Edge})
 
 Provides the list of possible directions (axes) associated with edges on a
 grid of dimension `N`.
 """
-# TODO: ::Val{N} is a dispatch-only argument (N is used via `where`, not the value).
-# Consider whether this is the right pattern or if N should be passed differently.
 edge_axes(::Val{N}, loc::Type{<:Edge}) where {N} = ntuple(identity, N)
 
+# TODO: same dispatch-only ::Val{2} pattern as above.
 """
     edge_axes(::Val{2}, loc::Type{Edge{Dual}})
 
 Special case for 2D `Dual` edges: returns `OffsetTuple{3}((3,))` to represent
 the single out-of-plane vorticity component.
 """
-# TODO: same dispatch-only ::Val{2} pattern as above.
 edge_axes(::Val{2}, loc::Type{Edge{Dual}}) = OffsetTuple{3}((3,))
 
 """

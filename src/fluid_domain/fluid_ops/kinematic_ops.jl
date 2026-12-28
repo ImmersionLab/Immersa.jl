@@ -322,6 +322,13 @@ function laplacian!(lap, u; h)
     lap
 end
 
+# TODO(wall-dirichlet): this is a uniform (-2 per axis) stencil, correct for the
+# far-field/ghost BC where the prescribed value sits at the ghost node. A
+# wall-Dirichlet BC (value prescribed AT the wall) instead uses the extrapolation
+# u_ghost = 2*u_wall - u_interior, which changes the near-wall diagonal (-2 -> -3).
+# Supporting it needs a boundary-aware variant of this operator (e.g. a BC-type
+# tag on the L-apply path), on top of the bc1 RHS change and the ghost-ring
+# buffer noted at `set_velocity_boundary!`.
 """
     laplacian(a, I; h)
 
@@ -344,13 +351,6 @@ caller's index range / boundary data.
 # Returns
 Scalar value of `∇² a` at `I`.
 """
-# TODO(wall-dirichlet): this is a uniform (-2 per axis) stencil, correct for the
-# far-field/ghost BC where the prescribed value sits at the ghost node. A
-# wall-Dirichlet BC (value prescribed AT the wall) instead uses the extrapolation
-# u_ghost = 2*u_wall - u_interior, which changes the near-wall diagonal (-2 -> -3).
-# Supporting it needs a boundary-aware variant of this operator (e.g. a BC-type
-# tag on the L-apply path), on top of the bc1 RHS change and the ghost-ring
-# buffer noted at `set_velocity_boundary!`.
 function laplacian(a, I::CartesianIndex{N}; h) where {N}
     δ = axisunit(I)
     aI = a[I]

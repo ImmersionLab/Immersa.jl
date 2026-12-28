@@ -6,7 +6,16 @@ on:
       - main
     tags:
       - '*'
+  pull_request:
   workflow_dispatch:
+
+# Documenter pushes the built site to the gh-pages branch.
+permissions:
+  contents: write
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-deploy:
@@ -21,6 +30,9 @@ jobs:
         with:
           version: '1.11'
 
+      - name: Cache Julia packages
+        uses: julia-actions/cache@v2
+
       - name: Install docs dependencies
         run: |
           julia --project=docs -e '
@@ -30,6 +42,8 @@ jobs:
             Pkg.instantiate()
           '
 
+      # On pull requests this only builds (catching broken docstrings and
+      # cross-references before merge); deploydocs skips deployment there.
       - name: Build and deploy docs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

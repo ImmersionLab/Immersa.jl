@@ -35,6 +35,9 @@ using IterativeSolvers
 using FunctionWrappers: FunctionWrapper
 import Adapt
 import FFTW
+import TOML
+using Printf
+import HDF5: HDF5, h5open, create_group, create_dataset, attributes, write_attribute
 
 # ------------------------------------------------------------------------
 # Public API Exports
@@ -50,6 +53,12 @@ export IrrotationalFlow, UniformFlow
 
 # Body dynamics and structure types
 export AbstractBody, AbstractPrescribedBody, StaticBody, MovingBody, GeometricNonlinearBody
+# Extension points for user-defined structural (deformable) models.
+export AbstractStructuralBody, AbstractStructuralOperators
+export SpringMassBody
+export GaussianMembrane
+export SpringMassMembraneBody
+export diatomic_phononic_material
 export StructureBC
 
 # Immersed boundary problem setup and solvers
@@ -63,6 +72,9 @@ export set_time!,
 # Time integration and diagnostics
 export CNAB
 export log_timestep
+
+# Case files (SU2-style input): load/validate, build, run
+export load_case, build_case, build_solver, run_case, CaseConfigError
 
 # ------------------------------------------------------------------------
 # Internal Source Files
@@ -95,6 +107,16 @@ include("body_domain/body_ops/prescribed_bodies.jl")
 
 # Models for deformable bodies
 include("body_domain/body_ops/structural_bodies.jl")
+
+# Lumped mass-spring structural model (shares the structural interface above)
+include("body_domain/body_ops/spring_mass_bodies.jl")
+
+# Gaussian membrane kinematics: interface displacement -> marker motion.
+# Pure geometry, composed with a structural model rather than owned by one.
+include("body_domain/body_ops/membrane_kinematics.jl")
+
+# Composed spring-mass + Gaussian-membrane structural body (the FSI-ready model).
+include("body_domain/body_ops/membrane_bodies.jl")
 
 # Fluid-domain operators: kinematic (rot/curl/nonlinear), spectral Laplacian, and
 # multidomain multigrid Poisson solver.
@@ -144,6 +166,14 @@ include("time_stepping/cnab_imap.jl")
 
 # Post-processing: checkpoint I/O and surface force extraction
 include("post_proc/post_proc.jl")
+
+# Case files: parse/validate case.toml, build the problem, run it (see src/config/).
+include("config/schema.jl")
+include("config/geometry.jl")
+include("config/motion.jl")
+include("config/builders.jl")
+include("config/output.jl")
+include("config/driver.jl")
 
 """
     load!(filename::AbstractString, x)
