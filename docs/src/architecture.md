@@ -21,7 +21,7 @@ src/
 │       ├── kinematic_ops.jl     curl, rot, nonlinear, divergence, gradient, Laplacian
 │       ├── laplacian_solver.jl  spectral (FFT) Poisson solver
 │       ├── multi_domain.jl      multi-level coarsen / interpolate / Poisson driver
-│       └── stretched_domain.jl  StretchedGrid and its metric-aware operators (IBPM)
+│       └── stretched_domain.jl  StretchedGrid and its metric-aware operators (IBPM, IMAP)
 ├── body_domain/             the Lagrangian side: bodies and structural models
 │   ├── lagrangian_grid.jl   AbstractBody, BodyPoints (marker container)
 │   └── body_ops/
@@ -35,10 +35,16 @@ src/
 │   └── force_redistribution.jl  f ↔ f̃ conversion and redistribution
 ├── init/                    problem definition and solver construction
 │   ├── problems.jl          formulations, IBProblem, couplers, the CNAB struct
-│   └── state.jl             formulation-specific unknowns (FastIBPMState, IBPMState)
+│   └── state.jl             formulation-specific unknowns (FastIBPMState, IBPMState, IMAPState)
 ├── time_stepping/           advancing the solution in time
-│   ├── assembly_ops.jl      operator building blocks (A⁻¹, B, Q) per formulation
-│   └── cnab.jl              step! and the prediction / coupling / projection stages
+│   ├── ops_common.jl        operators shared by several formulations
+│   ├── ops_fastibpm.jl      operator building blocks (A⁻¹, B, Q, P), one file
+│   ├── ops_ibpm.jl            per formulation
+│   ├── ops_imap.jl
+│   ├── cnab_common.jl       step!, the clock, and the generic stage entry points
+│   ├── cnab_fastibpm.jl     the stages of a time step, one file per formulation
+│   ├── cnab_ibpm.jl
+│   └── cnab_imap.jl
 ├── post_proc/
 │   └── post_proc.jl         surface forces, checkpoint save / load!
 └── config/                  case files (case.toml → running simulation)
@@ -82,9 +88,10 @@ grid, the body, the Reynolds number, the freestream and the formulation tag.
 clock, the coupler and the memory pools, and keeps the formulation-specific unknowns
 in `sol.state`, defined in `state.jl`.
 
-**`time_stepping/`** advances the solution. `cnab.jl` holds the stepping logic.
-`assembly_ops.jl` holds the operators it needs (viscous inverse `A⁻¹`, coupling
-operator `B`, `Q = [G Eᵀ]`), dispatched on the formulation.
+**`time_stepping/`** advances the solution. The `cnab_*.jl` files hold
+the stepping logic and the `ops_*.jl` files the operators it needs (viscous inverse
+`A⁻¹`, coupling operator `B`, `Q = [G Eᵀ]`, the IMAP projector `P`). Each formulation
+has its own pair of files, and the `*_common.jl` files hold what they share.
 
 **`post_proc/`** recovers physical surface forces from the solver state and
 reads/writes binary checkpoints.
@@ -102,9 +109,13 @@ dispatch on it:
 |:-----------------------------------|:----------------------|:----------------------------|:-------------------------|
 | [`FastIBPM`](@ref Immersa.FastIBPM) | vorticity ω, streamfunction ψ | FFT, multi-domain    | uniform `Grid`           |
 | [`IBPM`](@ref Immersa.IBPM)         | velocity q, pressure φ | CG on `B = QᵀBᴺQ`          | `Grid` or `StretchedGrid` |
+| [`IMAP`](@ref Immersa.IMAP)         | velocity q, pressure φ | CG on `B = GᵀBᴺPG`         | `Grid` or `StretchedGrid` |
 
-A third tag, [`IMAP`](@ref Immersa.IMAP) (Interface Manifold Aware Projection), is
-in development: it is defined but not yet wired into the time stepper.
+[`IMAP`](@ref Immersa.IMAP) (Interface Manifold Aware Projection) does not solve for a
+boundary force. The projector `P = I - R(RᵀR)⁻¹Rᵀ` keeps the velocity on the no-slip
+manifold `Rᵀu = 0`, so the iterative solve involves the pressure only, and the force is
+recovered afterwards. `P` is built once from the body geometry, so `IMAP` supports
+**static bodies only** for now: prescribed motion and FSI raise an error.
 
 ## Anatomy of a time step
 
@@ -124,8 +135,21 @@ step!(sol)
         recover_velocity!  (IBPM)     velocity from the projected q
 ```
 
+`IMAP` runs its own sequence, since it has no force to solve for:
+
+```
+step!(sol)
+ └─ _step!(sol, ::IMAP)
+     ├─ prediction_step!   as above, with the momentum terms projected by P
+     ├─ pressure_step!     solve for the pressure enforcing incompressibility (CG)
+     ├─ correction_step!   subtract the projected pressure gradient
+     ├─ recover_force!     boundary force, from what the projections removed (output only)
+     └─ recover_velocity!  velocity from the corrected q
+```
+
 On a `StretchedGrid`, the `IBPM` stages are replaced by their metric-aware
-counterparts in `cnab.jl` (`_prediction_stretched!`, and so on).
+counterparts in `cnab_ibpm.jl` (`_prediction_stretched!`, and so on), and the `IMAP`
+stages by the `StretchedGrid` methods in `cnab_imap.jl`.
 
 ## Include order
 

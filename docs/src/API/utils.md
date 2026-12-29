@@ -60,10 +60,10 @@ Pages   = ["utils/array_pools.jl"]
 
 ## Preconditioners
 
-**`utils/preconditioner.jl`**: preconditioners for the CG solve of the `IBPM`
-coupling step. [`NoPreconditioner`](@ref Immersa.NoPreconditioner) is the default.
-[`JacobiPreconditioner`](@ref Immersa.JacobiPreconditioner) uses the diagonal of
-`B = QᵀBᴺQ` and pays off on stretched grids, where the mass matrix spans several
+**`utils/preconditioner.jl`**: preconditioners for the CG solves of `IBPM`
+(coupling step) and `IMAP` (pressure step). [`NoPreconditioner`](@ref Immersa.NoPreconditioner) is the default.
+[`JacobiPreconditioner`](@ref Immersa.JacobiPreconditioner) uses an
+approximate diagonal of the system matrix `B` and pays off on stretched grids, where the mass matrix spans several
 orders of magnitude. To add a strategy, define a new `AbstractPreconditioner`
 subtype and a [`preconditioner_Pl`](@ref Immersa.preconditioner_Pl) method.
 

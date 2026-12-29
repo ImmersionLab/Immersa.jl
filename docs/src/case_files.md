@@ -38,7 +38,7 @@ which lists **every key** with its default, or copy one of the example cases in
 |:----------------------|:----------------------------------------------------------------------|
 | `[case]`              | name, backend (`CPU`, `CUDA`, `AMDGPU`)                               |
 | `[flow]`              | `Re`, `freestream` (its length sets 2D/3D), smooth start, user inflow |
-| `[grid]`              | uniform multi-domain grid, or stretched grid (IBPM)                   |
+| `[grid]`              | uniform multi-domain grid, or stretched grid (IBPM, IMAP)             |
 | `[[body]]`            | one block per body: shape, marker spacing, optional motion/structure  |
 | `[solver]`            | formulation, `dt`, `t_final`, delta function, restart                 |
 | `[initial_condition]` | optional vorticity blob to trigger shedding                           |
@@ -48,6 +48,20 @@ which lists **every key** with its default, or copy one of the example cases in
 All angles in a case file are in **degrees**; relative paths are relative to the case
 folder. Unknown keys are an error (with a suggestion for likely typos), so a misspelt
 parameter can never be silently ignored.
+
+## Choosing a formulation
+
+| `formulation` | Grids                | Bodies                       | Dimension |
+|:--------------|:---------------------|:-----------------------------|:---------:|
+| `"FastIBPM"`  | uniform, multi-level | static, moving, deformable   | 2D, 3D    |
+| `"IBPM"`      | uniform, stretched   | static, moving               | 2D        |
+| `"IMAP"`      | uniform, stretched   | static only                  | 2D        |
+
+With IMAP, set `spacing` close to 1: markers much denser than the grid make its
+projector singular. The optional key `viscous` selects how the viscous term is advanced:
+`"cn"` (the default on a uniform grid), `"euler"` (the default on a stretched grid) or
+`"ab2"`. The last two are explicit and limit the time step: in 2D, `dt / (Re h²)` must
+stay below 1/4 for `"euler"` and 1/8 for `"ab2"`.
 
 ## User-defined motion
 
@@ -92,7 +106,7 @@ julia --project=examples examples/post_proc/body_time_series.jl  examples/cylind
 Open `fluid_level1.pvd` and `body.pvd` in ParaView.
 
 - **Fluid:** one rectilinear grid per snapshot. In 2D it holds vorticity on the nodes
-  and velocity (and `p` for IBPM) at the cell centres; in 3D velocity and vorticity at
+  and velocity (and `p` for IBPM and IMAP) at the cell centres; in 3D velocity and vorticity at
   the cell centres. Only the finest level is exported by default; use `--levels=1,2`
   or `--levels=all` for the others (level 1 = finest).
 - **Body:** the markers at each snapshot, with the force of the fluid on each marker

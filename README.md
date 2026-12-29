@@ -7,6 +7,7 @@
 
 The package includes implementations of:
 - The immersed boundary projection method, both in primitive variables ([Taira & Colonius (2007)](https://doi.org/10.1016/j.jcp.2007.03.005)) and in the streamfunction-vorticity formulation ([Colonius & Taira (2008)](https://doi.org/10.1016/j.cma.2007.08.014))
+- IMAP (Interface Manifold Aware Projection), a primitive-variable formulation that enforces no-slip by projection instead of solving for a boundary force (static bodies only for now)
 - The strongly coupled FSI formulation of [Goza & Colonius (2017)](https://doi.org/10.1016/j.jcp.2017.02.027)
 
 Prescribed structural deformations are supported in both 2D and 3D flows. Strongly coupled FSI is currently limited to 2D configurations. The solver uses far-field boundary conditions and represents immersed structures as point clouds.
@@ -29,6 +30,7 @@ Each example is a folder in `examples/` with a `case.toml` case file. The keys a
 documented in `examples/case_template.toml`, which is also the starting point for a new case.
 - **cylinder_Re200:** static cylinder in a freestream, Re = 200 (vortex shedding).
 - **cylinder_Re40 / cylinder_Re40_PV:** static cylinder, Re = 40 (steady wake), streamfunction–vorticity and primitive-variable formulations.
+- **cylinder_Re40_IMAP / cylinder_Re40_IMAP_stretched:** static cylinder, Re = 40, manifold-projection (IMAP) formulation, on a compact uniform grid and a far-field stretched grid.
 - **moving_cylinder_Re40 / moving_cylinder_Re40_PV:** impulsively started cylinder translating through fluid at rest, Re = 40, both formulations.
 - **flag:** flexible flag in a freestream (strongly coupled FSI).
 - **naca0012:** rigid airfoil in a freestream.

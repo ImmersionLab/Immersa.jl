@@ -59,7 +59,7 @@ at compile time without runtime branches.
 Current subtypes:
 - `FastIBPM` — streamfunction-vorticity (nullspace) formulation. Colonius & Taira (2008)
 - `IBPM` — primitive variables formulation. Taira & Colonius (2007)
-- `IMAP` — primitive variables using the Interface Manifold Aware Projection Method. (in development)
+- `IMAP` — primitive variables using the Interface Manifold Aware Projection Method. (static bodies only)
 """
 abstract type AbstractFormulation end
 
@@ -308,7 +308,7 @@ select the matching pipeline.
     fluid_pool::A
     bndry_pool::A
     structure_pool::A
-    # Formulation-specific unknowns: `FastIBPMState` or `IBPMState`.
+    # Formulation-specific unknowns: `FastIBPMState`, `IBPMState` or `IMAPState`.
     const state::S
 end
 
@@ -397,8 +397,8 @@ type and the formulation.
     there is nothing to precompute.
   - **`IBPM` + *any* body (static included)** → `CNAB_Binv_Iterative` (CG).
 
-  - **`IMAP` + static body** (the only kind it supports) → [`IMAPCoupling`](@ref): the precomputed manifold
-    projector `P` plus the settings for the pressure solve.
+  - **`IMAP` + static body** (the only kind it supports) → [`IMAPCoupling`](@ref): the
+    precomputed manifold projector `P` plus the settings for the pressure solve.
 
 The `IBPM` case is the important constraint: the primitive `B = QᵀBᴺQ` acts on
 `λ = (φ, f_tilde)`, so it is `(#cells + N·n_b)` square — not `N·n_b`. Assembling
@@ -451,7 +451,7 @@ function coupling_Binv(
 end
 
 """
-    IMAPCoupling(proj, solve)
+    IMAPCoupling(proj, solve, symmetric, viscous)
 
 Body coupling for the `IMAP` formulation, stored in `PrescribedBodyCoupler.Binv`.
 
@@ -469,9 +469,9 @@ precomputed inverse in [`initial_sol`](@ref) rather than in the state.
 
 The fourth field, `viscous`, selects how the viscous term is discretized:
 
-- `:cn` (default) — Crank-Nicolson, the `A = (1/Δt)I - ½PL` of the notes, inverted
+- `:cn` (default on a uniform grid, not available on a stretched one) — Crank-Nicolson, the `A = (1/Δt)I - ½PL` of the notes, inverted
   by the truncated series `Bᴺ` and therefore carrying its truncation error.
-- `:euler` / `:ab2` — the whole viscous term explicit, at first order (forward
+- `:euler` (default on a stretched grid) / `:ab2` — the whole viscous term explicit, at first order (forward
   Euler) or second (folded into the Adams-Bashforth history beside the convective
   term). Then `A = (1/Δt)I` *exactly*, so `Bᴺ = Δt I`: no series, no truncation,
   and a pressure operator that is trivially symmetric. On a stretched grid this is
@@ -532,7 +532,7 @@ struct IMAPCoupling{P,S}
 end
 
 """
-    coupling_Binv(sol0, body, ::IMAP; precond=:auto)
+    coupling_Binv(sol0, body, ::IMAP; precond=:auto, coupling_tol=nothing, symmetric=true, viscous=:auto)
 
 `IMAP` method: build the manifold projector for the current geometry and pair it
 with the pressure-solve settings (see [`IMAPCoupling`](@ref)).
@@ -543,7 +543,10 @@ analogue of the `FastIBPM` precompute, and the reason the formulation carries no
 body-sized Krylov solve at all.
 
 `symmetric` selects the projected viscous series and therefore the Krylov method;
-see [`IMAPCoupling`](@ref). Leave it at `true` unless comparing the two.
+see [`IMAPCoupling`](@ref). Leave it at `true` unless comparing the two. `viscous`
+selects the viscous discretization (`:auto` follows the grid type), and `coupling_tol`
+the absolute tolerance of the pressure solve. From a `CNAB` call, pass `symmetric` and
+`viscous` through `formulation_args`.
 """
 function coupling_Binv(
     sol0::CNAB{N,T}, body::AbstractBody, ::IMAP;

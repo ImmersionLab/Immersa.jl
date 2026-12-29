@@ -11,6 +11,8 @@ which is also the starting point for a new case (see [Case files](@ref)).
 | `cylinder_Re200`           | 2D  | FastIBPM    | Static cylinder in a freestream, Re = 200 (vortex shedding)           |
 | `cylinder_Re40`            | 2D  | FastIBPM    | Static cylinder, Re = 40 (steady wake)                                |
 | `cylinder_Re40_PV`         | 2D  | IBPM        | Same as above, primitive variables                                    |
+| `cylinder_Re40_IMAP`       | 2D  | IMAP        | Static cylinder, Re = 40, manifold projection, compact uniform grid   |
+| `cylinder_Re40_IMAP_stretched` | 2D | IMAP     | Same as above, far-field stretched grid                               |
 | `moving_cylinder_Re40`     | 2D  | FastIBPM    | Impulsively started cylinder translating through fluid at rest       |
 | `moving_cylinder_Re40_PV`  | 2D  | IBPM        | Same as above, primitive variables                                    |
 | `flag`                     | 2D  | FastIBPM    | Flexible flag in a freestream (strongly coupled FSI)                  |

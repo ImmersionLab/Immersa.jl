@@ -174,7 +174,6 @@ that carries the mass-matrix conditioning we are cancelling:
 The pinned pressure DOF gets diagonal `1` (it is an identity row in the solved
 operator). Built once at setup and reused every step.
 """
-
 function jacobi_preconditioner(sol; pin=1)
     dt = sol.dt
     reg = sol.reg

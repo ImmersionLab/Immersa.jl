@@ -6,13 +6,15 @@ governed by the incompressible Navier–Stokes equations.
 
 ## Features
 
-- **Two IBPM formulations**, selected per problem with a formulation tag:
+- **Three formulations**, selected per problem with a formulation tag:
   - [`FastIBPM`](@ref Immersa.FastIBPM): streamfunction–vorticity, with a
     multi-domain far-field and FFT-based Poisson solves
     ([Colonius & Taira, 2008](https://doi.org/10.1016/j.cma.2007.08.014)).
   - [`IBPM`](@ref Immersa.IBPM): primitive variables (velocity–pressure), on a
     uniform or stretched grid
     ([Taira & Colonius, 2007](https://doi.org/10.1016/j.jcp.2007.03.005)).
+  - [`IMAP`](@ref Immersa.IMAP): primitive variables, with no-slip enforced by
+    projection instead of a boundary force. Static bodies only for now.
 - **Static, prescribed-motion and deformable bodies.** Prescribed deformations
   work in 2D and 3D. Strongly coupled FSI
   ([Goza & Colonius, 2017](https://doi.org/10.1016/j.jcp.2017.02.027)) is

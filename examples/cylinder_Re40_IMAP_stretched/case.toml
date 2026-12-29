@@ -1,0 +1,37 @@
+# Stationary cylinder, Re = 40, IMAP (manifold-projection) formulation on a STRETCHED
+# grid: the IMAP counterpart of examples/cylinder_Re40_PV, close to Case A of
+# Taira & Colonius (2007) (Δx_min = 0.04, Δt = 0.005, about 150² cells over [-30, 30]²).
+# Reference (Table 2, Re = 40): C_D = 1.54, l/d = 2.30.
+#
+# On a stretched grid IMAP treats the viscous term explicitly (viscous = "auto" selects
+# "euler"), which needs Δt / (Re Δx_min²) < 1/4 in 2D. Here it is 0.078; check it if you
+# refine Δx_min or increase Δt.
+
+[case]
+name = "cylinder_Re40_IMAP_stretched"
+
+[flow]
+Re         = 40.0
+freestream = [1.0, 0.0]
+
+[grid]
+type   = "stretched"
+h      = 0.04                            # Δx_min in the uniform core
+core   = [[-1.5, 1.5], [-1.5, 1.5]]      # uniform region (must contain the body)
+growth = 1.13
+extent = [[-30.0, 30.0], [-30.0, 30.0]]  # far field
+
+[[body]]
+name    = "cylinder"
+shape   = "cylinder"
+radius  = 0.5
+spacing = 1.0                            # Δs ≈ Δx (Taira & Colonius §3.3)
+
+[solver]
+formulation = "IMAP"
+dt          = 0.005
+t_final     = 25.0                       # C_D settles by t ≈ 20–25; takes a few hours
+
+[output]
+snapshot_every = 200
+fields         = ["omega", "u", "p"]
