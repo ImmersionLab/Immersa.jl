@@ -1,0 +1,37 @@
+# Stationary cylinder, Re = 40, IMAP (manifold-projection) formulation on a compact
+# UNIFORM grid. Same primitive variables as IBPM, but no-slip is enforced by projecting
+# onto the constraint manifold instead of solving for a boundary force, so the linear
+# solve each step is the pressure system alone.
+#
+# The lateral boundaries are only 3 diameters away, so blockage raises C_D well above
+# the far-field value (IMAP and IBPM both give ≈ 2.26 on this grid). Compare with
+# Taira & Colonius (2007) using examples/cylinder_Re40_IMAP_stretched instead.
+
+[case]
+name = "cylinder_Re40_IMAP"
+
+[flow]
+Re         = 40.0
+freestream = [1.0, 0.0]
+
+[grid]
+type   = "uniform"
+h      = 0.05
+limits = [[-3.0, 6.0], [-3.0, 3.0]]
+levels = 1                               # IMAP is single-level
+
+[[body]]
+name    = "cylinder"
+shape   = "cylinder"
+radius  = 0.5
+spacing = 1.0                            # Δs ≈ Δx (Taira & Colonius §3.3). Much denser
+                                         #   markers make the IMAP projector singular
+
+[solver]
+formulation = "IMAP"                     # viscous = "auto": Crank–Nicolson on this grid
+dt          = 0.01
+t_final     = 25.0                       # C_D settles by t ≈ 20–25
+
+[output]
+snapshot_every = 50
+fields         = ["omega", "u", "p"]

@@ -59,7 +59,7 @@ at compile time without runtime branches.
 Current subtypes:
 - `FastIBPM` — streamfunction-vorticity (nullspace) formulation. Colonius & Taira (2008)
 - `IBPM` — primitive variables formulation. Taira & Colonius (2007)
-- `IMAP` — primitive variables using the Interface Manifold Aware Projection Method. (in development)
+- `IMAP` — primitive variables using the Interface Manifold Aware Projection Method. (static bodies only)
 """
 abstract type AbstractFormulation end
 
@@ -199,36 +199,40 @@ struct PrescribedBodyCoupler{M} <: AbstractCoupler
 end
 
 """
-    FsiCoupler{T,O<:GeometricNonlinearBodyOperators,B}
+    FsiCoupler{T,O<:AbstractStructuralOperators,B}
 
-A subtype of `AbstractCoupler` for fluid–structure interaction (FSI) problems 
-with nonlinear structural dynamics.
+A subtype of `AbstractCoupler` for fluid–structure interaction (FSI) problems
+with deformable structural dynamics.
 
-This type encapsulates the structural state, geometric nonlinear operators, solver 
-tolerance, BiCGStab solver arguments, and iteration limits required for solving 
-coupled FSI problems using the CNAB time integration framework. 
+This type encapsulates the structural state, the structural operators, solver
+tolerance, BiCGStab solver arguments, and iteration limits required for solving
+coupled FSI problems using the CNAB time integration framework.
 
-The keyword constructor allows easy setup of the coupler, including automatic 
-initialization of the structural state and operators for a given `GeometricNonlinearBody`.
+The coupler is **model-agnostic**: it works with any [`AbstractStructuralBody`](@ref)
+and stores whatever [`AbstractStructuralOperators`](@ref) that body's
+`structural_operators` returns. The keyword constructor sets up the coupler,
+including automatic initialization of the structural state and operators for the
+given body. `GeometricNonlinearBody` is the only structural model currently
+shipped, but nothing here is specific to it.
 
 # Fields
 - `state::StructuralState{T}`          : Current state of the structural body (displacements, velocities, deformations), parameterized by numeric type `T`.
-- `ops::O`                             : Operator object representing the geometric nonlinear structural model.
+- `ops::O`                             : Operator object for the structural model (see [`AbstractStructuralOperators`](@ref)).
 - `tol::T`                             : Numerical tolerance for the iterative solve.
 - `bicgstabl_args::B`                  : Arguments for the BiCGStab(ℓ) iterative solver (tuple or named container).
 - `maxiter::Int`                       : Maximum iterations during the solver phase.
 
 # Arguments (via keyword constructor)
 - `backend::CPU`                       : Computation backend (CPU-based).
-- `body::GeometricNonlinearBody{N,T}`  : Nonlinear structural body with `N` spatial dimensions and numeric type `T`.
-- `tol`                                : Solver tolerance (default `1e-5`).
+- `body::AbstractStructuralBody`       : Deformable structural body. Its scalar type `T` is obtained through [`structural_scalar_type`](@ref).
+- `tol`                                : Solver tolerance (default `T(1e-5)` — the value `1e-5` in the body's own scalar type).
 - `bicgstabl_args`                     : Solver arguments (default `(; abstol=T(1e-5), reltol=T(0.0))`).
 - `maxiter::Int`                       : Maximum iterations (default `100`).
 
 # Returns
 A fully initialized `FsiCoupler` instance ready to couple the fluid and structural solvers in FSI simulations.
 """
-@kwdef struct FsiCoupler{T,O<:GeometricNonlinearBodyOperators,B} <: AbstractCoupler
+@kwdef struct FsiCoupler{T,O<:AbstractStructuralOperators,B} <: AbstractCoupler
     state::StructuralState{T}
     ops::O
     tol::T
@@ -236,17 +240,19 @@ A fully initialized `FsiCoupler` instance ready to couple the fluid and structur
     maxiter::Int
 end
 
+# The scalar type is fetched through the structural-body interface rather than read
+# off the body's type parameters, so any `AbstractStructuralBody` can supply it.
+FsiCoupler(backend::CPU, body::AbstractStructuralBody; kwargs...) =
+    FsiCoupler(backend, body, structural_scalar_type(body); kwargs...)
+
 function FsiCoupler(
     backend::CPU,
-    body::GeometricNonlinearBody{N,T};
-    tol=1e-5,
+    body::AbstractStructuralBody,
+    ::Type{T};
+    tol=T(1e-5),
     bicgstabl_args=(; abstol=T(1e-5), reltol=T(0.0)),
     maxiter=100,
-) where {N,T}
-    n = deforming_point_count(body)
-    nel = n - 1
-    nf = N * point_count(body)
-
+) where {T}
     state = StructuralState{T}(backend, structure_var_count(body))
     ops = structural_operators(backend, body)
 
@@ -302,10 +308,24 @@ select the matching pipeline.
     fluid_pool::A
     bndry_pool::A
     structure_pool::A
-    # Formulation-specific unknowns: `FastIBPMState` or `IBPMState`.
+    # Formulation-specific unknowns: `FastIBPMState`, `IBPMState` or `IMAPState`.
     const state::S
 end
 
+"""
+    _check_body_support(body, formulation)
+
+Throw an `ArgumentError` if `formulation` cannot handle `body`.
+
+`IMAP` supports static bodies only (single or grouped). Its projector is built once
+from the initial geometry and enforces `Rᵀu = 0`, so a moving body would otherwise
+run and silently give wrong results, and a deformable body has no FSI coupling.
+"""
+_check_body_support(::AbstractBody, ::AbstractFormulation) = nothing
+_check_body_support(::Union{AbstractStaticBody,StaticGroupedBody}, ::IMAP) = nothing
+_check_body_support(::AbstractBody, ::IMAP) = throw(ArgumentError(
+    "prescribed motion and coupled FSI are not supported for IMAP yet: " *
+    "use static bodies only, or another formulation (FastIBPM, IBPM)"))
 
 function CNAB(
     prob::IBProblem{N,T};
@@ -317,12 +337,14 @@ function CNAB(
     coupler_args=(;),
     precond=:auto,
     # Extra options for the formulation's `coupling_Binv`, splatted into it. Used
-    # by `IMAP` (`symmetric`); the other formulations take
+    # by `IMAP` (`symmetric`, `viscous`); the other formulations take
     # none, so passing any for them is a MethodError by design.
     formulation_args=(;),
+    coupling_tol=nothing,
 ) where {N,T}
     grid = prob.grid
     body = prob.body
+    _check_body_support(body, prob.formulation)
 
     n_ib = point_count(body)
     n_structure = structure_var_count(body)
@@ -351,11 +373,16 @@ function CNAB(
         state=formulation_state(backend, grid, prob.formulation, n_ib, n_step),
     )
 
-    sol = initial_sol(backend, body, args, coupler_args; precond, formulation_args)
+    sol = initial_sol(
+        backend, body, args, coupler_args; precond, coupling_tol, formulation_args
+    )
 
     sol
 end
 
+# FastIBPM ignores `precond` (it uses a precomputed inverse or BiCGStab, not the
+# preconditioned CG). The kwarg is accepted only for a uniform call interface.
+# The precomputed (direct) static path ignores `coupling_tol` likewise.
 """
     coupling_Binv(sol0, body, formulation)
 
@@ -370,8 +397,8 @@ type and the formulation.
     there is nothing to precompute.
   - **`IBPM` + *any* body (static included)** → `CNAB_Binv_Iterative` (CG).
 
-  - **`IMAP` + any body** → [`IMAPCoupling`](@ref): the precomputed manifold
-    projector `P` plus the settings for the pressure solve.
+  - **`IMAP` + static body** (the only kind it supports) → [`IMAPCoupling`](@ref): the
+    precomputed manifold projector `P` plus the settings for the pressure solve.
 
 The `IBPM` case is the important constraint: the primitive `B = QᵀBᴺQ` acts on
 `λ = (φ, f_tilde)`, so it is `(#cells + N·n_b)` square — not `N·n_b`. Assembling
@@ -383,24 +410,48 @@ reuse the `FastIBPM` precompute shortcut.
 `IMAP` splits the difference: its body-sized operator is the Gram matrix `RᵀR`,
 which is `N·n_b` square and therefore *is* precomputable in the `FastIBPM` style,
 while the remaining pressure system is grid-sized and stays iterative.
+
+`coupling_tol`, when given, sets the absolute tolerance of the iterative solve;
+`nothing` selects the per-formulation default (`FASTIBPM_COUPLING_ABSTOL` for the
+FastIBPM BiCGStab, the `CNAB_Binv_Iterative` default for the IBPM CG and the IMAP
+pressure solve).
 """
-# FastIBPM ignores `precond` (it uses a precomputed inverse or BiCGStab, not the
-# preconditioned CG). The kwarg is accepted only for a uniform call interface.
-coupling_Binv(sol0::CNAB, ::AbstractStaticBody, ::FastIBPM; precond=:auto) =
+coupling_Binv(sol0::CNAB, ::AbstractStaticBody, ::FastIBPM; precond=:auto, coupling_tol=nothing) =
+    B_inverse_rigid(sol0)
+# A group of static bodies never moves either: same precompute.
+coupling_Binv(sol0::CNAB, ::StaticGroupedBody, ::FastIBPM; precond=:auto, coupling_tol=nothing) =
     B_inverse_rigid(sol0)
 
-coupling_Binv(sol0::CNAB{N,T}, ::AbstractBody, ::FastIBPM; precond=:auto) where {N,T} =
-    CNAB_Binv_Iterative{T}()
+"""
+    FASTIBPM_COUPLING_ABSTOL
 
-function coupling_Binv(sol0::CNAB{N,T}, ::AbstractBody, ::IBPM; precond=:auto) where {N,T}
+Default absolute tolerance of the BiCGStab(ℓ) coupling solve for FastIBPM moving
+bodies. BiCGStab(ℓ) starts from a random shadow residual, so forces differ between
+runs by roughly the tolerance; on the oscillating-plate case `1e-5` gave errors and
+run-to-run spread of ~1e-3 in the force coefficients, `1e-7` gives ~1e-5 for ~65%
+more time per step.
+"""
+const FASTIBPM_COUPLING_ABSTOL = 1e-7
+
+function coupling_Binv(
+    sol0::CNAB{N,T}, ::AbstractBody, ::FastIBPM; precond=:auto, coupling_tol=nothing
+) where {N,T}
+    CNAB_Binv_Iterative{T}(; abstol=T(something(coupling_tol, FASTIBPM_COUPLING_ABSTOL)))
+end
+
+function coupling_Binv(
+    sol0::CNAB{N,T}, ::AbstractBody, ::IBPM; precond=:auto, coupling_tol=nothing
+) where {N,T}
     # `precond` selects the CG preconditioner (see `_build_precond`). The default
     # `:auto` builds a Jacobi one on a stretched grid — whose mass matrix spans
     # several orders of magnitude and ill-conditions the CG — and identity otherwise.
-    CNAB_Binv_Iterative{T}(; precond=_build_precond(precond, sol0))
+    p = _build_precond(precond, sol0)
+    isnothing(coupling_tol) ? CNAB_Binv_Iterative{T}(; precond=p) :
+    CNAB_Binv_Iterative{T}(; precond=p, abstol=T(coupling_tol))
 end
 
 """
-    IMAPCoupling(proj, solve)
+    IMAPCoupling(proj, solve, symmetric, viscous)
 
 Body coupling for the `IMAP` formulation, stored in `PrescribedBodyCoupler.Binv`.
 
@@ -418,9 +469,9 @@ precomputed inverse in [`initial_sol`](@ref) rather than in the state.
 
 The fourth field, `viscous`, selects how the viscous term is discretized:
 
-- `:cn` (default) — Crank-Nicolson, the `A = (1/Δt)I - ½PL` of the notes, inverted
+- `:cn` (default on a uniform grid, not available on a stretched one) — Crank-Nicolson, the `A = (1/Δt)I - ½PL` of the notes, inverted
   by the truncated series `Bᴺ` and therefore carrying its truncation error.
-- `:euler` / `:ab2` — the whole viscous term explicit, at first order (forward
+- `:euler` (default on a stretched grid) / `:ab2` — the whole viscous term explicit, at first order (forward
   Euler) or second (folded into the Adams-Bashforth history beside the convective
   term). Then `A = (1/Δt)I` *exactly*, so `Bᴺ = Δt I`: no series, no truncation,
   and a pressure operator that is trivially symmetric. On a stretched grid this is
@@ -481,7 +532,7 @@ struct IMAPCoupling{P,S}
 end
 
 """
-    coupling_Binv(sol0, body, ::IMAP; precond=:auto)
+    coupling_Binv(sol0, body, ::IMAP; precond=:auto, coupling_tol=nothing, symmetric=true, viscous=:auto)
 
 `IMAP` method: build the manifold projector for the current geometry and pair it
 with the pressure-solve settings (see [`IMAPCoupling`](@ref)).
@@ -492,11 +543,14 @@ analogue of the `FastIBPM` precompute, and the reason the formulation carries no
 body-sized Krylov solve at all.
 
 `symmetric` selects the projected viscous series and therefore the Krylov method;
-see [`IMAPCoupling`](@ref). Leave it at `true` unless comparing the two.
+see [`IMAPCoupling`](@ref). Leave it at `true` unless comparing the two. `viscous`
+selects the viscous discretization (`:auto` follows the grid type), and `coupling_tol`
+the absolute tolerance of the pressure solve. From a `CNAB` call, pass `symmetric` and
+`viscous` through `formulation_args`.
 """
 function coupling_Binv(
     sol0::CNAB{N,T}, body::AbstractBody, ::IMAP;
-    precond=:auto, symmetric=true, viscous=:auto,
+    precond=:auto, coupling_tol=nothing, symmetric=true, viscous=:auto,
 ) where {N,T}
     stretched = sol0.prob.grid isa StretchedGrid
     # `:auto` follows the grid. A stretched grid needs an explicit viscous term:
@@ -515,18 +569,18 @@ function coupling_Binv(
     proj = ManifoldProjection(
         get_backend(sol0.f_tilde), sol0.prob.grid, sol0.reg, point_count(body)
     )
-    IMAPCoupling(
-        proj, CNAB_Binv_Iterative{T}(; precond=_build_precond_imap(precond, sol0)),
-        symmetric, viscous,
-    )
+    p = _build_precond_imap(precond, sol0)
+    solve = isnothing(coupling_tol) ? CNAB_Binv_Iterative{T}(; precond=p) :
+            CNAB_Binv_Iterative{T}(; precond=p, abstol=T(coupling_tol))
+    IMAPCoupling(proj, solve, symmetric, viscous)
 end
 """
     initial_sol(backend, body, sol_args, coupler_args)
 
 Initialize a CNAB simulation object based on the type of body in the problem.
 
-This function has two methods depending on whether `body` is a static or geometrically 
-nonlinear (deforming) body:
+This function has methods depending on whether `body` is static, prescribed-motion,
+or deformable (structural):
 
 1. **Static Body Initialization (`AbstractStaticBody`)**  
    - Constructs a temporary CNAB with a `NothingCoupler`.  
@@ -537,8 +591,8 @@ nonlinear (deforming) body:
    - Builds the final CNAB object with the coupler.  
    - Sets simulation time and initializes fluid fields.
 
-2. **Geometric Nonlinear Body Initialization (`GeometricNonlinearBody`)**  
-   - Constructs an `FsiCoupler` for nonlinear structural dynamics.  
+2. **Structural Body Initialization (`AbstractStructuralBody`)**
+   - Constructs an `FsiCoupler` for the structural dynamics.
    - Builds the CNAB object with this coupler.  
    - Sets simulation time and zeros the fluid fields.  
    - Splits prescribed and deforming points.  
@@ -548,7 +602,7 @@ nonlinear (deforming) body:
 
 # Arguments
 - `backend`                 : Computation backend (`CPU()` or GPU device).  
-- `body`                    : The body in the problem (`AbstractStaticBody` or `GeometricNonlinearBody`).  
+- `body`                    : The body in the problem (`AbstractStaticBody`, `AbstractPrescribedBody`, or `AbstractStructuralBody`).
 - `sol_args`                : Named tuple with CNAB fields and buffers.  
 - `coupler_args`            : Keyword arguments passed to the coupler constructor.
 
@@ -556,15 +610,17 @@ nonlinear (deforming) body:
 A fully initialized `CNAB` object ready for time integration, configured according 
 to the type of body and the specified coupling strategy.
 """
-
 function initial_sol(
-    backend, body::AbstractStaticBody, sol_args, coupler_args; precond=:auto, formulation_args=(;)
+    backend, body::AbstractStaticBody, sol_args, coupler_args;
+    precond=:auto, coupling_tol=nothing, formulation_args=(;),
 )
     sol0 = CNAB(; sol_args..., coupler=NothingCoupler())
 
     init_body_points!(sol0.points, body)
     update_weights!(sol0.reg, sol0.prob.grid, sol0.points.x, eachindex(sol0.points.x))
-    Binv = coupling_Binv(sol0, body, sol0.prob.formulation; precond, formulation_args...)
+    Binv = coupling_Binv(
+        sol0, body, sol0.prob.formulation; precond, coupling_tol, formulation_args...
+    )
 
     coupler = PrescribedBodyCoupler(Binv; coupler_args...)
     sol = CNAB(; sol_args..., coupler)
@@ -578,7 +634,8 @@ end
 # Arturo: Add initial sol for moving bodies
 
 function initial_sol(
-    backend, body::AbstractPrescribedBody, sol_args, coupler_args; precond=:auto, formulation_args=(;)
+    backend, body::AbstractPrescribedBody, sol_args, coupler_args;
+    precond=:auto, coupling_tol=nothing, formulation_args=(;),
 )
     # Build a temporary CNAB to get geometry-dependent weights
     sol0 = CNAB(; sol_args..., coupler=NothingCoupler())
@@ -591,7 +648,9 @@ function initial_sol(
     update_redist_weights!(sol0)
 
     # A moving body changes `B` every step, so there is nothing to precompute.
-    Binv = coupling_Binv(sol0, body, sol0.prob.formulation; precond, formulation_args...)
+    Binv = coupling_Binv(
+        sol0, body, sol0.prob.formulation; precond, coupling_tol, formulation_args...
+    )
 
     coupler = PrescribedBodyCoupler(Binv; coupler_args...)
     sol = CNAB(; sol_args..., coupler)
@@ -603,9 +662,17 @@ function initial_sol(
 end
 
 function initial_sol(
-    backend, body::GeometricNonlinearBody{N,T}, sol_args, coupler_args;
-    precond=:auto, formulation_args=(;),
-) where {N,T}
+    backend, body::AbstractStructuralBody, sol_args, coupler_args; precond=:auto,
+    coupling_tol=nothing,  # FSI: tolerance of the fluid–structure iteration, ‖Δχ‖∞/‖χ‖∞
+    formulation_args=(;),
+)
+    # The scalar type comes from the structural-body interface rather than from a
+    # type parameter, so `coupling_tol` converts correctly for any structural
+    # model. For a `GeometricNonlinearBody{N,T}` this is exactly the previous
+    # `T(coupling_tol)`: `structural_scalar_type` returns that same `T`.
+    if !isnothing(coupling_tol)
+        coupler_args = (; coupler_args..., tol=structural_scalar_type(body)(coupling_tol))
+    end
     coupler = FsiCoupler(backend, body; coupler_args...)
     sol = CNAB(; sol_args..., coupler)
     set_time!(sol, 0)
@@ -614,7 +681,7 @@ function initial_sol(
     i_deform = deforming_point_range(body)
     i_prescribed = prescribed_point_range(body)
 
-    init_body_points!(view(sol.points, i_prescribed), body.prescribed)
+    init_body_points!(view(sol.points, i_prescribed), prescribed_body(body))
     update_structure!(sol.points, coupler.state, body, coupler.ops, sol.i, sol.t)
     init_structure_operators!(coupler.ops, body, sol.points, coupler.state, sol.dt)
     update_weights!(sol.reg, sol.prob.grid, sol.points.x, eachindex(sol.points.x))

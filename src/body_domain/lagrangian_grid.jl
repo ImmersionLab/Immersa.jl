@@ -3,7 +3,9 @@ Lagrangian (body) grid definitions for the immersed boundary projection method.
 
 Defines the data structures representing the Lagrangian marker points that
 discretise immersed bodies on the fluid grid:
-  - `AbstractBody`  — root abstract type for all immersed-body models.
+  - `AbstractBody`            — root abstract type for all immersed-body models.
+  - `AbstractStructuralBody`  — root abstract type for deformable (FSI) bodies.
+  - `AbstractStructuralOperators` — root abstract type for their operator containers.
   - `BodyPoints`    — container for Lagrangian marker positions, velocities,
                       and quadrature weights; the fundamental Lagrangian grid object.
 """
@@ -20,6 +22,77 @@ fluid. A body specifies a set of points and prescribes the flow velocity
 in a small region near each point.
 """
 abstract type AbstractBody end
+
+# ---------------------------------------------------------------------------
+# Structural (deformable) body interface
+# ---------------------------------------------------------------------------
+
+"""
+    AbstractStructuralBody <: AbstractBody
+
+Root abstract type for **deformable** bodies whose motion is obtained by solving
+a structural model coupled to the fluid (as opposed to `AbstractPrescribedBody`,
+whose motion is imposed).
+
+The generic FSI machinery — `FsiCoupler`, `initial_sol`, `B_deform_mul!` and the
+`_coupling_step!` iteration — is written against this type. A concrete structural
+model plugs in by subtyping it and providing methods for the interface below; the
+solver never touches the model's fields directly.
+
+Required interface (all dispatched on the concrete body type):
+
+  - [`structural_scalar_type`](@ref)`(body)`  : scalar type `T` of the model.
+  - [`prescribed_body`](@ref)`(body)`         : the prescribed sub-body (may be `NothingBody()`).
+  - `structure_var_count(body)`               : number of structural DOFs.
+  - `deforming_point_range(body)`             : index range of deforming points.
+  - `prescribed_point_range(body)`            : index range of prescribed points.
+  - `point_count(body)`                       : total number of Lagrangian points.
+  - `structural_operators(backend, body)`     : build the `AbstractStructuralOperators`.
+  - `init_structure_operators!`, `update_structure_operators!`
+  - `update_structure!`, `update_structure_bc!`
+  - `structure_to_fluid_displacement!`, `fluid_to_structure_force!`
+
+The only implementation at present is
+[`GeometricNonlinearBody`](@ref) (co-rotational beam).
+"""
+abstract type AbstractStructuralBody <: AbstractBody end
+
+"""
+    AbstractStructuralOperators
+
+Root abstract type for the operator containers built by `structural_operators`
+for an [`AbstractStructuralBody`](@ref) (mass/stiffness operators, projection
+operators, internal-force vectors and scratch space).
+
+The generic coupler [`FsiCoupler`](@ref) stores one of these and passes it back
+to the model-specific routines; what it actually holds is entirely up to the
+structural model.
+"""
+abstract type AbstractStructuralOperators end
+
+"""
+    structural_scalar_type(body::AbstractStructuralBody) -> Type
+
+Return the scalar type `T` (e.g. `Float64`) in which `body` stores its structural
+state. Used by the generic [`FsiCoupler`](@ref) constructor to allocate the
+`StructuralState` and to type the solver tolerances, without assuming anything
+about the body's fields or type parameters.
+"""
+function structural_scalar_type end
+
+"""
+    prescribed_body(body::AbstractStructuralBody) -> AbstractPrescribedBody
+
+Return the prescribed-motion sub-body attached to `body` (e.g. a clamped root or a
+moving base), or `NothingBody()` if there is none.
+
+This is the single accessor the generic FSI code uses to reach the prescribed
+points, so a structural model is free to store (or synthesise) that sub-body
+however it likes. The returned value must be an `AbstractPrescribedBody`, since
+the solver forwards it to `init_body_points!`, `update_body_points!` and
+`update_reg!`, and its point count must match `prescribed_point_range(body)`.
+"""
+function prescribed_body end
 
 # ---------------------------------------------------------------------------
 # Lagrangian marker data structure

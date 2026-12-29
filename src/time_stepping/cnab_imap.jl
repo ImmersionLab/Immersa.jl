@@ -37,8 +37,13 @@ solve.
     confused: `P` enforces no-slip and lives inside stages 1 and 2, while this
     one enforces incompressibility.
 
-IMAP is uniform-`Grid` only — `formulation_state` refuses anything else at
-construction — so unlike `IBPM` there is no grid dispatch here.
+The step dispatches on the grid type, as `IBPM` does. The equations above are the
+uniform-`Grid` pipeline (Crank-Nicolson viscous term by default). On a `StretchedGrid`
+the viscous term is explicit and the operators are mass-weighted; see
+[`IMAPCoupling`](@ref).
+
+IMAP supports static bodies only: the `CNAB` constructor refuses prescribed motion
+and deformable bodies.
 """
 
 # Effective truncation order of `Bᴺ`. The explicit-viscous variants have

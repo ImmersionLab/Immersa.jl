@@ -1,7 +1,7 @@
 name = "Immersa"
 uuid = "85cb7101-fa04-42ca-aa22-643afc162d9a"
 version = "0.1.0"
-authors = ["NUFGroup and contributors"]
+authors = ["ImmersionLab and contributors"]
 
 [deps]
 AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
@@ -17,6 +17,7 @@ LinearMaps = "7a12625a-238d-50fd-b39a-03d52299707e"
 OffsetArrays = "6fe1bfb0-de20-5000-8ca7-80f57d26f881"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 WriteVTK = "64499a7a-5c06-52f2-abe2-ccb03c286192"
 
 [compat]
