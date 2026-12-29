@@ -321,6 +321,84 @@ function test_tip_tracking()
         load_error(BASE * CYLINDER * "track_tip = true\n"))
 end
 
+# IMAP through a case file: `text` with the solver and grid keys IMAP needs.
+imap_case(text; solver="") = replace(text,
+    "dt      = 0.01" => "dt = 0.01\nformulation = \"IMAP\"\n" * solver, "levels = 2" => "levels = 1")
+
+const STRETCHED = """type   = "stretched"
+h      = 0.1
+core   = [[-1.0, 1.0], [-1.0, 1.0]]
+extent = [[-3.0, 3.0], [-3.0, 3.0]]
+growth = 1.2"""
+stretched(text) = replace(text,
+    "h      = 0.1\nlimits = [[-2.0, 2.0], [-2.0, 2.0]]\nlevels = 1" => STRETCHED)
+
+function test_imap()
+    withp(text) = replace(text, "log_every      = 0" => "log_every = 0\nfields = [\"omega\", \"u\", \"p\"]")
+    base = withp(imap_case(BASE))
+    for text in (base, stretched(base))
+        mktempdir() do dir
+            sol = quiet_run(write_case(dir, text * CYLINDER))
+            @test sol.prob.formulation isa Immersa.IMAP
+            @test sol.prob.grid isa (text === base ? Grid : StretchedGrid)
+            @test sol.coupler.Binv.viscous === (text === base ? :cn : :euler)
+            @test noslip_residual(sol) < 1e-12
+
+            # Same result as the same problem set up from a script.
+            direct = CNAB(
+                IBProblem(sol.prob.grid, sol.prob.body, 100.0, UniformFlow(t -> SA[1.0, 0.0]), Immersa.IMAP());
+                dt=0.01, delta=Immersa.DeltaYang3S2(),
+            )
+            foreach(_ -> step!(direct), 1:sol.i)
+            @test surface_force_sum(sol) ≈ surface_force_sum(direct)
+
+            # Snapshots 1, 3, 5 hold the single-level primitive fields.
+            h5open(joinpath(dir, "output", "solution.h5")) do f
+                @test read(f["all/Cd"])[end] ≈ 2 * surface_force_sum(sol)[1]
+                for name in ("omega", "ux", "uy", "p")
+                    d = read(f["snapshots/$name"])
+                    @test size(d)[3:4] == (1, 3)
+                    @test all(isfinite, d) && any(!iszero, d)
+                end
+            end
+        end
+    end
+
+    # Solver options reach IMAP.
+    opts = imap_case(BASE; solver="viscous = \"ab2\"\ncoupling_tol = 1e-9")
+    mktempdir() do dir
+        B = build_solver(build_case(write_case(dir, opts * CYLINDER))).coupler.Binv
+        @test B.viscous === :ab2 && B.solve.abstol == 1e-9
+    end
+
+    # Unsupported set-ups stop with a clear message.
+    plain = imap_case(BASE)
+    moving = """
+      [body.motion]
+      type     = "translate"
+      velocity = [0.1, 0.0]
+    """
+    flag = """
+    [[body]]
+    model  = "deformable"
+    shape  = "plate"
+    length = 1.0
+      [body.structure]
+      mass                  = 0.1
+      bending_stiffness     = 0.01
+      extensional_stiffness = 100.0
+    """
+    for body in (CYLINDER * moving, flag)
+        @test occursin("prescribed motion and coupled FSI are not supported", load_error(plain * body))
+    end
+    @test occursin("`levels` must be 1", load_error(replace(plain, "levels = 1" => "levels = 2") * CYLINDER))
+    @test occursin("not available on a stretched grid",
+        load_error(stretched(imap_case(BASE; solver="viscous = \"cn\"")) * CYLINDER))
+    @test occursin("only available with formulation = \"IMAP\"",
+        load_error(replace(BASE, "dt      = 0.01" => "dt = 0.01\nviscous = \"cn\"") * CYLINDER))
+    @test occursin("3D cases currently support only", load_error(imap_case(replace(BASE_3D, "dt      = 0.02" => "dt      = 0.01"))))
+end
+
 function run_all()
     @testset "validation" test_validation()
     @testset "static run" test_static_run()
@@ -332,6 +410,7 @@ function run_all()
     @testset "3D static sphere" test_3d_static()
     @testset "3D moving sphere" test_3d_moving()
     @testset "trailing-edge tracking" test_tip_tracking()
+    @testset "IMAP" test_imap()
 end
 
 end # module

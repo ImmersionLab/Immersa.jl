@@ -66,10 +66,38 @@ function test_mixed_group()
     @test maximum(norm, F1 .- F2) < 1e-10
 end
 
+# IMAP: a static group equals the merged static body; anything that moves is refused.
+function test_imap_bodies()
+    grid = Grid(; h=H, n=SA[40, 40], x0=SA[-2.0, -2.0], levels=1)
+    u0 = UniformFlow(t -> SA[1.0, 0.0])
+    solver(body) = CNAB(IBProblem(grid, body, 100.0, u0, Immersa.IMAP()); dt=0.01)
+    function force(body)
+        sol = solver(body)
+        foreach(_ -> step!(sol), 1:10)
+        @test noslip_residual(sol) < 1e-12
+        surface_force_sum(sol)
+    end
+    a, b = StaticBody(XA, DS), StaticBody(XB, DS)
+    @test norm(force(StaticBody([XA; XB], [DS; DS])) - force(GroupedPrescribedBody((a, b)))) < 1e-10
+
+    moving = MovingBody(XB, DS, (x, u, i, t) -> heave!(x, u, XB, t))
+    n = length(XA)
+    beam = GeometricNonlinearBody(;
+        xref=XA, ds0=DS, m=fill(0.1, n), kb=fill(0.01, n), ke=fill(100.0, n),
+        bcs=Immersa.StructureBC{Float64}[],
+    )
+    for body in (moving, GroupedPrescribedBody((a, moving)), beam)
+        err = try; solver(body); nothing; catch e; e; end
+        @test err isa ArgumentError
+        @test occursin("prescribed motion and coupled FSI are not supported for IMAP yet", err.msg)
+    end
+end
+
 function run_all()
     @testset "ranges" test_ranges()
     @testset "static group = single static body" test_static_group()
     @testset "static + moving group = single moving body" test_mixed_group()
+    @testset "IMAP: static only" test_imap_bodies()
 end
 
 end # module

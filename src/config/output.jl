@@ -34,7 +34,7 @@ mutable struct CaseOutput{N}
     fields::Vector{String}
     coef_scale::Float64     # 1 / (½ U² A)
     f_host::Vector{SVector{N,Float64}}
-    ω_buf::Any              # IBPM vorticity work array
+    ω_buf::Any              # IBPM/IMAP vorticity work array
     tips::Vector{Pair{String,Int}}  # body name => tip marker (bodies with track_tip = true)
 end
 
@@ -137,17 +137,17 @@ function history_header(layout::BodyLayout, N, tips=Pair{String,Int}[])
     join(cols, ",")
 end
 
-# ω, u (and p for IBPM) snapshot datasets, with the level axis kept for every
+# ω, u (and p for IBPM and IMAP) snapshot datasets, with the level axis kept for every
 # formulation: (nx, ny, levels, n_snapshot).
 function create_field_datasets!(sg, sol::CNAB{2,T}, fields, n_snap) where {T}
     grid = sol.prob.grid
     st = sol.state
-    ibpm = sol.prob.formulation isa IBPM
-    levels = ibpm ? 1 : grid.levels
+    primitive = sol.prob.formulation isa Union{IBPM,IMAP}  # u-p state, single level
+    levels = primitive ? 1 : grid.levels
 
-    ω_buf = ibpm ? grid_zeros(get_backend(st.φ), grid, Loc_ω) : nothing
-    ω_ref = ibpm ? ω_buf[3] : st.ω[1][3]
-    u_ref = ibpm ? st.u_full : st.u[1]
+    ω_buf = primitive ? grid_zeros(get_backend(st.φ), grid, Loc_ω) : nothing
+    ω_ref = primitive ? ω_buf[3] : st.ω[1][3]
+    u_ref = primitive ? st.u_full : st.u[1]
 
     if "omega" in fields
         d = create_dataset(sg, "omega", T, (size(ω_ref)..., levels, n_snap))
@@ -166,7 +166,7 @@ function create_field_datasets!(sg, sol::CNAB{2,T}, fields, n_snap) where {T}
     xs = zeros(T, length(r[1]), levels)
     ys = zeros(T, length(r[2]), levels)
     for lev in 1:levels
-        X, Y = ibpm ? coord(grid, Loc_ω(3), r) : coord(grid, Loc_ω(3), r, lev)
+        X, Y = primitive ? coord(grid, Loc_ω(3), r) : coord(grid, Loc_ω(3), r, lev)
         xs[:, lev] = X[:, 1]
         ys[:, lev] = Y[:, 1]
     end
@@ -198,8 +198,8 @@ function create_field_datasets!(sg, sol::CNAB{3,T}, fields, n_snap) where {T}
     nothing
 end
 
-# IBPM keeps only velocity; recompute ω = ∇×u for output (as cylinder_PV.jl did).
-function _ibpm_vorticity!(ω, sol)
+# IBPM and IMAP keep only velocity; recompute ω = ∇×u for output (as cylinder_PV.jl did).
+function _primitive_vorticity!(ω, sol)
     foreach(a -> fill!(a, 0), ω)
     g = sol.prob.grid
     v = grid_view(ω, g, Loc_ω, ExcludeBoundary())
@@ -271,8 +271,8 @@ function write_snapshot!(out::CaseOutput{N}, sol::CNAB, k) where {N}
         end
         return nothing
     end
-    if sol.prob.formulation isa IBPM
-        "omega" in out.fields && (sg["omega"][:, :, 1, k] = nv(_ibpm_vorticity!(out.ω_buf, sol)[3]))
+    if sol.prob.formulation isa Union{IBPM,IMAP}
+        "omega" in out.fields && (sg["omega"][:, :, 1, k] = nv(_primitive_vorticity!(out.ω_buf, sol)[3]))
         if "u" in out.fields
             sg["ux"][:, :, 1, k] = nv(st.u_full[1])
             sg["uy"][:, :, 1, k] = nv(st.u_full[2])

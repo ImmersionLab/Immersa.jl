@@ -113,7 +113,8 @@ function build_case(cfg::CaseConfig)
     grid = build_grid(cfg.grid, cfg.dim)
     body, layout = build_bodies(cfg, gridstep(grid))
     u0 = UniformFlow(make_freestream(cfg.flow, Val(cfg.dim)))
-    formulation = cfg.solver.formulation == "IBPM" ? IBPM() : FastIBPM()
+    formulation = cfg.solver.formulation == "IBPM" ? IBPM() :
+                  cfg.solver.formulation == "IMAP" ? IMAP() : FastIBPM()
     prob = IBProblem(grid, body, cfg.flow.Re, u0, formulation)
     n_steps = 1 + round(Int, cfg.solver.t_final / cfg.solver.dt)
     CaseSetup(cfg, prob, layout, backend, n_steps)
@@ -133,6 +134,8 @@ function build_solver(setup::CaseSetup)
     deformable = prob.body isa GeometricNonlinearBody
     # Same BiCGStab settings as the original flag.jl example.
     coupler_args = deformable ? (; bicgstabl_args=(;)) : (;)
+    # Only IMAP takes formulation-specific options.
+    formulation_args = prob.formulation isa IMAP ? (; viscous=Symbol(s.viscous)) : (;)
     sol = CNAB(
         prob;
         dt=s.dt,
@@ -142,6 +145,7 @@ function build_solver(setup::CaseSetup)
         coupler_args,
         precond=Symbol(s.preconditioner),
         coupling_tol=s.coupling_tol,
+        formulation_args,
     )
 
     if deformable && cfg.bodies[1].structure.initial_angle != 0

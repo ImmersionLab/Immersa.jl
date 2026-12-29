@@ -28,12 +28,12 @@ ramp_time  = 0.0            # > 0: smooth start U(t) = s(2 - s) U, s = min(t / r
 [grid]
 type = "uniform"            # uniform | stretched
 
-# --- type = "uniform" (FastIBPM or IBPM)
+# --- type = "uniform" (FastIBPM, IBPM or IMAP)
 h      = 0.02                          # (required) finest cell size
 limits = [[-1.0, 3.0], [-2.0, 2.0]]    # (required) finest-level [min, max] per axis
-levels = 1                             # multi-domain levels; each doubles the extent
+levels = 1                             # multi-domain levels; each doubles the extent (IMAP: 1 only)
 
-# --- type = "stretched" (IBPM only): uniform core + geometric growth
+# --- type = "stretched" (IBPM or IMAP): uniform core + geometric growth
 # h      = 0.04                         # (required) cell size in the core
 # core   = [[-1.5, 1.5], [-1.5, 1.5]]   # (required) uniform region, must contain the bodies
 # extent = [[-30.0, 30.0], [-30.0, 30.0]] # (required) far-field box
@@ -80,7 +80,7 @@ center = [0.0, 0.0]
 #                           #   separated by spaces/commas; '#' starts a comment
 # closed = true             # 2D without ds: does the last point connect to the first?
 
-# --- Prescribed motion. Leave this section out for a static body.
+# --- Prescribed motion (FastIBPM or IBPM). Leave this section out for a static body.
 #   [body.motion]
 #   type = "translate"           # translate | oscillate | pitch_heave | user
 #
@@ -123,16 +123,22 @@ center = [0.0, 0.0]
 [solver]
 formulation    = "FastIBPM" # FastIBPM (streamfunction-vorticity, the default if omitted)
                             #   | IBPM (primitive variables)
+                            #   | IMAP (primitive variables, no-slip by projection;
+                            #           2D, static bodies only)
 dt             = 0.002      # (required)
 t_final        = 10.0       # (required)
 delta          = "Yang3S2"  # discrete delta function, support radius in cells:
                             #   Yang3S2 (3) | Yang3S (2) | Roma (1.5, Roma et al. 1999)
 ab_order       = 2          # Adams-Bashforth order for the nonlinear term
-preconditioner = "auto"     # IBPM only: auto | none | jacobi
+preconditioner = "auto"     # IBPM and IMAP: auto | none | jacobi
+# viscous      = "auto"     # IMAP only, viscous term: auto | cn | euler | ab2
+#                           #   auto: cn on a uniform grid, euler on a stretched one;
+#                           #   cn is not available on a stretched grid
 # coupling_tol = 1e-7       # tolerance of the iterative body coupling:
 #                           #   rigid moving bodies: absolute tolerance of the force solve
 #                           #     (FastIBPM: default 1e-7, BiCGStab; IBPM: default 1e-5, CG;
 #                           #      unused for FastIBPM static bodies)
+#                           #   IMAP: absolute tolerance of the pressure solve (default 1e-5, CG)
 #                           #   deformable bodies: fluid–structure iteration stops when
 #                           #     ‖Δχ‖∞/‖χ‖∞ < coupling_tol (default 1e-5)
 # restart_from = "output/restart_0001000.bin"   # FastIBPM, rigid bodies
@@ -152,7 +158,7 @@ length   = 1.0              # 2D: A = length (per unit span)
 directory      = "output"
 history_every  = 1          # forces → history.csv and solution.h5
 snapshot_every = 100        # fields → solution.h5 (0 = never); counted from step 1
-fields         = ["omega", "u"]  # omega | u | p (p: IBPM only)
+fields         = ["omega", "u"]  # omega | u | p (p: IBPM and IMAP)
 log_every      = 100        # progress line on screen (0 = silent)
 restart_every  = 0          # checkpoint every N steps (0 = off), FastIBPM, rigid bodies
 overwrite      = true       # false: refuse to overwrite an existing solution.h5

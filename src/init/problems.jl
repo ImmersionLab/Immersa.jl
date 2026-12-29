@@ -312,6 +312,20 @@ select the matching pipeline.
     const state::S
 end
 
+"""
+    _check_body_support(body, formulation)
+
+Throw an `ArgumentError` if `formulation` cannot handle `body`.
+
+`IMAP` supports static bodies only (single or grouped). Its projector is built once
+from the initial geometry and enforces `Rᵀu = 0`, so a moving body would otherwise
+run and silently give wrong results, and a deformable body has no FSI coupling.
+"""
+_check_body_support(::AbstractBody, ::AbstractFormulation) = nothing
+_check_body_support(::Union{AbstractStaticBody,StaticGroupedBody}, ::IMAP) = nothing
+_check_body_support(::AbstractBody, ::IMAP) = throw(ArgumentError(
+    "prescribed motion and coupled FSI are not supported for IMAP yet: " *
+    "use static bodies only, or another formulation (FastIBPM, IBPM)"))
 
 function CNAB(
     prob::IBProblem{N,T};
@@ -323,13 +337,14 @@ function CNAB(
     coupler_args=(;),
     precond=:auto,
     # Extra options for the formulation's `coupling_Binv`, splatted into it. Used
-    # by `IMAP` (`symmetric`); the other formulations take
+    # by `IMAP` (`symmetric`, `viscous`); the other formulations take
     # none, so passing any for them is a MethodError by design.
     formulation_args=(;),
     coupling_tol=nothing,
 ) where {N,T}
     grid = prob.grid
     body = prob.body
+    _check_body_support(body, prob.formulation)
 
     n_ib = point_count(body)
     n_structure = structure_var_count(body)
@@ -382,7 +397,7 @@ type and the formulation.
     there is nothing to precompute.
   - **`IBPM` + *any* body (static included)** → `CNAB_Binv_Iterative` (CG).
 
-  - **`IMAP` + any body** → [`IMAPCoupling`](@ref): the precomputed manifold
+  - **`IMAP` + static body** (the only kind it supports) → [`IMAPCoupling`](@ref): the precomputed manifold
     projector `P` plus the settings for the pressure solve.
 
 The `IBPM` case is the important constraint: the primitive `B = QᵀBᴺQ` acts on

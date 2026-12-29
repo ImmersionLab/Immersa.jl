@@ -244,7 +244,7 @@ function load_case(path::AbstractString)
     dim in (2, 3) || config_error("[flow] `freestream` must have 2 or 3 entries (sets the problem dimension)")
 
     solver = parse_solver(subsection(top, "solver"; required=true), dir)
-    dim == 3 && solver.formulation == "IBPM" &&
+    dim == 3 && solver.formulation != "FastIBPM" &&
         config_error("3D cases currently support only [solver] formulation = \"FastIBPM\"")
     grid = parse_grid(subsection(top, "grid"; required=true), dim, solver)
     bodies = parse_bodies(get(raw, "body", nothing), dim, dir, solver)
@@ -280,12 +280,16 @@ end
 # --- [solver] ---------------------------------------------------------------
 
 function parse_solver(s, dir)
-    formulation = get_string(s, "formulation", "FastIBPM"; allowed=("FastIBPM", "IBPM"))
+    formulation = get_string(s, "formulation", "FastIBPM"; allowed=("FastIBPM", "IBPM", "IMAP"))
     dt = get_float(s, "dt"; min=0, strict_min=true)
     t_final = get_float(s, "t_final"; min=0, strict_min=true)
     delta = get_string(s, "delta", "Yang3S2"; allowed=("Yang3S", "Yang3S2", "Roma"))
     ab_order = get_int(s, "ab_order", 2; min=1)
     preconditioner = get_string(s, "preconditioner", "auto"; allowed=("auto", "none", "jacobi"))
+    # IMAP: time discretization of the viscous term; "auto" follows the grid type.
+    haskey(s, "viscous") && formulation != "IMAP" &&
+        config_error("[solver] `viscous` is only available with formulation = \"IMAP\"")
+    viscous = get_string(s, "viscous", "auto"; allowed=("auto", "cn", "euler", "ab2"))
     # Absolute tolerance of the iterative coupling solve; absent → solver default.
     coupling_tol = haskey(s, "coupling_tol") ?
                    get_float(s, "coupling_tol"; min=0, strict_min=true) : nothing
@@ -293,7 +297,8 @@ function parse_solver(s, dir)
     check_unknown_keys(s)
     !isnothing(restart_from) && formulation != "FastIBPM" &&
         config_error("[solver] `restart_from` is only supported with formulation = \"FastIBPM\"")
-    (; formulation, dt, t_final, delta, ab_order, preconditioner, coupling_tol, restart_from)
+    (; formulation, dt, t_final, delta, ab_order, preconditioner, viscous, coupling_tol,
+        restart_from)
 end
 
 # --- [grid] -----------------------------------------------------------------
@@ -304,10 +309,14 @@ function parse_grid(s, dim, solver)
         h = get_float(s, "h"; min=0, strict_min=true)
         limits = get_limits(s, "limits"; len=dim)
         levels = get_int(s, "levels", 1; min=1)
+        solver.formulation == "IMAP" && levels > 1 &&
+            config_error("[grid] `levels` must be 1 with [solver] formulation = \"IMAP\" (single-level solver)")
         (; type, h, limits, levels)
     else
-        solver.formulation == "IBPM" ||
-            config_error("[grid] type = \"stretched\" requires [solver] formulation = \"IBPM\"")
+        solver.formulation in ("IBPM", "IMAP") ||
+            config_error("[grid] type = \"stretched\" requires [solver] formulation = \"IBPM\" or \"IMAP\"")
+        solver.viscous == "cn" &&
+            config_error("[solver] viscous = \"cn\" is not available on a stretched grid: use \"euler\" or \"ab2\"")
         h = get_float(s, "h"; min=0, strict_min=true)
         core = get_limits(s, "core"; len=dim)
         extent = get_limits(s, "extent"; len=dim)
@@ -340,6 +349,14 @@ function parse_bodies(raw, dim, dir, solver)
     end
     names = [b.name for b in bodies]
     allunique(names) || config_error("[[body]] names must be unique, got $(names)")
+    if solver.formulation == "IMAP"
+        for b in bodies
+            b.model == "deformable" || !isnothing(b.motion) || continue
+            config_error("[body \"$(b.name)\"] prescribed motion and coupled FSI are not " *
+                         "supported for formulation = \"IMAP\" yet: use static bodies only, " *
+                         "or another formulation")
+        end
+    end
     if any(b -> b.model == "deformable", bodies)
         length(bodies) == 1 ||
             config_error("a deformable body cannot (yet) be combined with other bodies")
@@ -508,7 +525,7 @@ function parse_output(s, dir, solver)
     end
     history_every = get_int(s, "history_every", 1; min=1)
     snapshot_every = get_int(s, "snapshot_every", 100; min=0)
-    allowed = solver.formulation == "IBPM" ? ("omega", "u", "p") : ("omega", "u")
+    allowed = solver.formulation in ("IBPM", "IMAP") ? ("omega", "u", "p") : ("omega", "u")
     fields = get_string_list(s, "fields", ["omega", "u"]; allowed)
     log_every = get_int(s, "log_every", 100; min=0)
     restart_every = get_int(s, "restart_every", 0; min=0)
